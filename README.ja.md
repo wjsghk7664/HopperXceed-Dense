@@ -1,0 +1,94 @@
+# HopperXceed-Dense
+
+<!-- XCEED-HUB-BANNER-V1 -->
+> 🚀 **統合ハブ `v1.1.0` リリース：** **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** （全6世代 NVIDIA アーキテクチャ `sm_70..sm_121a` + `sm_61`、MoE + Dense + 異種マルチGPU、ネイティブ `FITQ 2.0`・`XQ v2.2`）から決定論的にエクスポートされた専用派生リポジトリです。**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · [インタラクティブ設定ハブ](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [ディスカッション](https://github.com/wjsghk7664/CUDAXceed/discussions)
+
+<p align="center">
+  <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" />
+  <img src="https://img.shields.io/badge/Arch-Hopper%20(sm__90a)-76B900.svg" alt="Hopper sm_90a" />
+  <img src="https://img.shields.io/badge/Scope-Lean%20Dense%2FVLM-0D9488.svg" alt="Scope" />
+  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.1.0-2563EB.svg" alt="Upstream CUDAXceed v1.1.0" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
+</p>
+
+アップストリーム **[CUDAXceed v1.1.0](https://github.com/wjsghk7664/CUDAXceed)** から決定論的にエクスポートされた軽量スタンドアロン Hopper Dense/VLM 専用派生リポジトリです（`CX_ARCH_PACKS=hopper;ampere;portable`、`CX_MODEL_SCOPE=dense`）。
+
+---
+
+## 主なアーキテクチャ特長
+
+- **軽量スタンドアロン Hopper `sm_90a` Dense/VLM エンジン**：MoE コンパイル単位ゼロ（`223` ファイル）、標準 `vx` エイリアスと共に `hxd` バイナリを出力し、ネイティブ `wgmma.mma_async`（`m64nNk16` FP16・`m64nNk32` FP8 E4M3）、ハードウェア 2D TMA、228 KiB FA3、`PDL`、50 MiB L2 常駐（`CUPTI dropped=0`、`STL=0`）を実装します。
+- **ネイティブ `FITQ 2.0` & `XQ v2.2` 対応**：`FITQ 2.0`（`Container v2`、15コード・トレリス、Plain8、Block-128 A8）、`XQ v2.2`（`VXQ v2.1`/`ATXQ v2`/`TXQ v1`、`hxq_wgmma_sm90.cuh`）、`W4A8-FP8`（`NVFP4` → FP8 E4M3 WGMMA）に加え、ロスレス `DFlash-2` 投機デコードおよび Vision VLM に対応します。
+- **実機 H100 80GB SXM5 Cycle 5 Roofline 実測**：`Muse-Glimmer-1.5-30B`（`FITQ 2.0`）4K/16K/32K プリフィル **`9,883.1 / 8,960.1 / 8,095.9 tok/s`**（`5.80×`）、RAW **`125.71 tok/s`**、`C=16` **`677.23 / 764.40 tok/s`**（`4.91×`）；`Muse-30B`（`NVFP4-SP` `W4A8-FP8`）4K プリフィル **`10,067.4 tok/s`**（`5.41×`）、RAW **`84.76 tok/s`**（`3.85×`）、`C=16` **`789.15 / 870.93 tok/s`**。
+
+---
+
+## リポジトリプロファイル
+
+| 項目 | 値 |
+| :--- | :--- |
+| **リリースバージョン** | **`v1.1.0`**（`CUDAXceed` main の `XQ v2.2` + PR #18/#19 含む同期） |
+| **対象アーキテクチャ** | **Hopper (`sm_90a`)** — H100 SXM5 80GB、H100 PCIe 80GB、H100 NVL 94GB、H200 SXM 141GB、GH200 Grace Hopper |
+| **モデル範囲** | **軽量スタンドアロン汎用 Dense/VLM 専用**（MoE コンパイル単位ゼロ；`Muse-Glimmer`、`Gemma 2/3/4`、`Llama 3/3.3`、`Qwen 2.5/3`、`Phi-3/4`、`EXAONE`、Vision VLM） |
+| **CMake 軸** | `CX_ARCH_PACKS=hopper;ampere;portable` · `CX_MODEL_SCOPE=dense` · `HXD_CUDA_ARCH=90a-real` |
+| **出力バイナリ** | `hxd` + `vx` エイリアス |
+| **CUDA ツールキット** | CUDA 12.8 / 12.9+（`sm_90a` WGMMA/TMA のため 12.9+ 推奨） |
+| **姉妹フォーク** | **[HopperXceed](https://github.com/wjsghk7664/HopperXceed)** |
+| **量子化コーデック** | **`FITQ 2.0`**、**`XQ v2.2`**（`VXQ v2.1`/`ATXQ v2`/`TXQ v1`）、`W4A8-FP8`（`NVFP4`）、`FP8 E4M3`、`FITQ 1.0`/`FITQ-128`、`VTQ 1.0`、GGUF |
+
+---
+
+## クイックスタート
+
+### 1. ビルドとテスト
+
+```bash
+# CUDA ビルド（sm_90a、-Werror）
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DHXD_CUDA=ON -DHXD_CUDA_ARCH="90a-real" -DHXD_WERROR=ON
+cmake --build build-cuda -j
+
+# ホスト単体テスト（GPU 不要）
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DHXD_CUDA=OFF -DHXD_WERROR=ON
+cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+```
+
+### 2. 実行とサービング
+
+```bash
+# GPU 合成カーネル自己検証（0 failures 期待）
+./build-cuda/hxd kcheck
+
+# OpenAI / Anthropic / Responses / Ollama HTTP サーバー（ロスレス DFlash-2 + Vision + INT8/FP8 KV）
+./build-cuda/hxd serve \
+  --model ./models/model.fitq \
+  --drafter ./models/drafter_dflash2.gguf \
+  --max-slots 16 --paged-kv-tokens 16384 --kv-mode i8 --no-relax \
+  --host 127.0.0.1 --port 8080
+
+# hxd と併せて標準 vx エイリアスもインストールされます：
+./build-cuda/vx serve ./models/model.fitq --drafter ./models/drafter_dflash2.gguf --port 8080
+```
+
+---
+
+## 実機ハードウェア検証ベンチマーク（`v1.1.0` Cycle 5 最終）
+
+実機 **1× NVIDIA H100 80GB HBM3 SXM5**（`sm_90a`、132 SMs、実測 HBM3 `2,905–2,972 GB/s`、`CUPTI dropped=0`、`STL=0`）実測結果：
+
+| モデル | 量子化・配置 | 純粋プリフィル (`tok/s`) | ロスレス RAW デコード (`T=0.0`, `tok/s`) | マルチユーザーサービング (`T=0.0`, `tok/s`) | C0 → Cycle 5 最終 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Muse-Glimmer-1.5-30B-FITQ2-16G-32k`** | **FITQ 2.0** (`3.61 bpw`, `11.69 GiB`, 100% HBM3, INT8 KV) | 4K: **`9,883.1`** / 16K: **`8,960.1`** / 32K: **`8,095.9`** | `M=1` Struct: **`125.71`** | `C=1`: `101.65`/`106.15` · `C=4`: `222.76`/`231.63` · `C=8`: `394.13`/`424.69` · `C=16`: **`677.23`** agg / **`764.40`** pure | 4K/16K/32K PF **`5.80× / 5.35× / 4.94×`**, `C=16` **`4.91×`**, `STL=0` |
+| **`AX-Muse-Glimmer-1.5-30B-NVFP4`** | **NVFP4-SP** (`W4A8-FP8` WGMMA, `4.50 bpw`, `14.60 GiB`, 100% HBM3, INT8 KV) | 4K: **`10,067.4`** / 16K: **`8,938.4`** / 32K: **`8,074.0`** | `M=1` Struct: **`84.76`** | `C=1`: `76.93`/`78.48` · `C=4`: `247.56`/`256.78` · `C=8`: `471.54`/`500.80` · `C=16`: **`789.15`** agg / **`870.93`** pure | 4K/16K/32K PF **`5.41× / 4.91× / 4.55×`**, RAW **`3.85×`**, `C=16` **`3.20× / 2.93×`** |
+
+---
+
+## 検証ゲートとドキュメント
+
+- **H100 `sm_90a` ゲート（`GCC 13.3 + CUDA 12.9`、`-DVX_WERROR=ON`）**：`hxd kcheck` `0 failure(s)`、`CUPTI dropped=0`、WGMMA `STL=0`。
+- **詳細ドキュメント**：[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md) · [docs/MODELS.ja.md](docs/MODELS.ja.md) · [docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md) · [docs/RELEASE_NOTES_v1.1.0.ja.md](docs/RELEASE_NOTES_v1.1.0.ja.md)。
+- **ライセンス**：[MIT](LICENSE) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
