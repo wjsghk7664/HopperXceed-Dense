@@ -1,7 +1,7 @@
 # HopperXceed-Dense
 
 <!-- XCEED-HUB-BANNER-V1 -->
-> 🚀 **統合ハブ `v1.1.0` リリース：** **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** （全6世代 NVIDIA アーキテクチャ `sm_70..sm_121a` + `sm_61`、MoE + Dense + 異種マルチGPU、ネイティブ `FITQ 2.0`・`XQ v2.2`）から決定論的にエクスポートされた専用派生リポジトリです。**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · [インタラクティブ設定ハブ](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [ディスカッション](https://github.com/wjsghk7664/CUDAXceed/discussions)
+> 🚀 **統合ハブ `CUDAXceed v1.1.0` リリース：** 本アーキテクチャ特化フォークは 6 世代ネイティブ統合エンジン **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**（`sm_70..sm_121a` + `sm_61`）からビルドされています。**[統合ハブを Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · [インタラクティブセットアップハブ](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [スポンサー](https://github.com/sponsors/wjsghk7664)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
