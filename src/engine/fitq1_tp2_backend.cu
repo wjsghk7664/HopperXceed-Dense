@@ -1074,11 +1074,16 @@ class Fitq1Tp2Backend final : public EngineBackend {
     return slot_seq_len_[static_cast<size_t>(slot_id)];
   }
   int max_logit_rows() const override { return logit_row_cap_; }
+  int max_eval_batch_tokens() const override { return std::min(kMaxBatchTokens, max_batch_); }
   int device() const override { return ranks_[0].dev; }
   bool uses_int8_kv() const override { return kv_int8_; }
   bool uses_fp4_kv() const override { return kv_fp4_; }
   bool uses_paged_kv() const override { return use_paged_kv_; }
   PagedKvStats paged_kv_stats() const override { return use_paged_kv_ ? paged_glob_.stats() : PagedKvStats{}; }
+  int slot_allocated_kv_blocks(int slot_id) const override {
+    validate_slot(slot_id);
+    return use_paged_kv_ ? static_cast<int>(paged_glob_.slot_block_table(slot_id).size()) : 0;
+  }
   const model::DenseModelSpec& spec() const override { return spec_; }
   const plan::SplitPlan& split_plan() const override { return plan_; }
   const EngineStats& stats() const override { return stats_; }
@@ -1455,12 +1460,12 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (n_seqs > max_slots_) vx::fail("Fitq1Tp2Backend::prefill_batch: n_seqs={} > max_slots={}", n_seqs, max_slots_);
 
     int total_m = 0, max_seq_toks = 0, max_prefix_len = 0, n_finished = 0;
-    uint32_t used_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& sl = slices[static_cast<size_t>(s)];
       validate_slot(sl.slot_id);
-      if ((used_mask & (1u << sl.slot_id)) != 0u) vx::fail("prefill_batch: duplicate slot_id {}", sl.slot_id);
-      used_mask |= (1u << sl.slot_id);
+      if (used_slots[static_cast<size_t>(sl.slot_id)] != 0u) vx::fail("prefill_batch: duplicate slot_id {}", sl.slot_id);
+      used_slots[static_cast<size_t>(sl.slot_id)] = 1u;
       const int mc = static_cast<int>(sl.tokens.size());
       if (mc <= 0) vx::fail("prefill_batch: empty slice for slot {}", sl.slot_id);
       const int cur_seq = slot_seq_len_[static_cast<size_t>(sl.slot_id)];
@@ -1734,12 +1739,12 @@ class Fitq1Tp2Backend final : public EngineBackend {
     }
     const int max_total_m = std::min(kMaxBatchTokens, max_batch_);
     int total_m = 0, max_seq_toks = 0, max_prefix_len = 0;
-    uint32_t used_slot_mask = 0u;
+    uint8_t used_slots[kMaxBatchSlots] = {};
     for (int s = 0; s < n_seqs; ++s) {
       const auto& w = windows[static_cast<size_t>(s)];
       validate_slot(w.slot_id);
-      if ((used_slot_mask & (1u << w.slot_id)) != 0u) vx::fail("evaluate_batch: duplicate slot_id {}", w.slot_id);
-      used_slot_mask |= (1u << w.slot_id);
+      if (used_slots[static_cast<size_t>(w.slot_id)] != 0u) vx::fail("evaluate_batch: duplicate slot_id {}", w.slot_id);
+      used_slots[static_cast<size_t>(w.slot_id)] = 1u;
       const int mc = static_cast<int>(w.tokens.size());
       if (mc <= 0 || mc > kMaxSpecWindow) vx::fail("evaluate_batch: tokens.size()={} out of range", mc);
       if (!w.parent.empty() && static_cast<int>(w.parent.size()) != mc) vx::fail("evaluate_batch: parent mismatch");

@@ -3591,7 +3591,11 @@ int run_gpu_kcheck(int device) {
       }
       const double cos_gemv = cosine_similarity(h_gemv, ref_gemv);
       const double cos_pf = cosine_similarity(h_pf, ref_pf);
-      const bool ok_tp = (cos_gemv > 0.99999) && (cos_pf > 0.9999);
+      // On Hopper sm_90a, Q8_0 M>=32 dispatches directly to native Block-128 FP8 E4M3 WGMMA (3-bit mantissa -> cos ~0.9993).
+      const bool hopper_q8_fp8 =
+          (tp == static_cast<uint32_t>(vx::GgmlType::Q8_0)) && (kern::gpu::current_device_cc() == 90);
+      const double min_cos_pf = hopper_q8_fp8 ? 0.9985 : 0.9999;
+      const bool ok_tp = (cos_gemv > 0.99999) && (cos_pf > min_cos_pf);
       if (ok_tp) ++u_pass;
       else {
         ++failures;

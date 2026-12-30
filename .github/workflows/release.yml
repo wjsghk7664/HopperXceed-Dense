@@ -1,10 +1,7 @@
-# Auto-generated from CUDAXceed v1.1.1 SSOT via scripts/export_fork.py (hopperxceed-dense)
+# Auto-generated from CUDAXceed v1.1.2 SSOT via scripts/export_fork.py (hopperxceed-dense)
 name: Release (HopperXceed-Dense)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:

@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.1.1 SSOT via scripts/export_fork.py (hopperxceed-dense)
+# Auto-generated from CUDAXceed v1.1.2 SSOT via scripts/export_fork.py (hopperxceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(HopperXceedDense VERSION 1.1.1 LANGUAGES CXX)
+project(HopperXceedDense VERSION 1.1.2 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)

@@ -544,7 +544,7 @@ struct ServerConfig {
   std::string model_id = "cudaxceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
-  int prefill_chunk_size = engine::kPrefillChunkSize;
+  int prefill_chunk_size = 0;          // 0 = auto (target.max_batch_tokens()); >0 = explicit chunk cap
   int default_max_tokens = 0;          // 0 = auto (min(4096, max_context/2))
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
@@ -552,7 +552,7 @@ struct ServerConfig {
   bool allow_unauthenticated = false;  // explicit opt-in to bind non-loopback host without --api-key
   std::string cors_origin = "";        // opt-in CORS Access-Control-Allow-Origin (empty by default per SECURITY.md)
   size_t max_http_body_bytes = 64u << 20;  // maximum HTTP request body size in bytes (default 64 MiB)
-  size_t max_pending_jobs = 0;         // 0 = auto max(64, max_slots * 4)
+  size_t max_pending_jobs = 0;         // 0 = auto max(1024, max_slots * 16)
   std::string reasoning_replay = "auto";  // VoltaXceed-Dense#10: auto|all|last-turn|none
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in

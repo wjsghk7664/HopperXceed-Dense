@@ -728,6 +728,10 @@ class PagedKvPool {
   int max_context() const { return max_context_; }
   int max_blocks_per_slot() const { return max_blocks_per_slot_; }
   int total_phys_blocks() const { return total_phys_blocks_; }
+  int slot_num_blocks(int slot_id) const {
+    check_slot(slot_id);
+    return static_cast<int>(slot_blocks_[static_cast<size_t>(slot_id)].size());
+  }
   bool bt_is_collapsed_2d() const noexcept { return collapse_2d_; }
   int bt_layers_stored() const noexcept { return collapse_2d_ ? 1 : n_global_layers_; }
   size_t bt_total_elems() const noexcept {
