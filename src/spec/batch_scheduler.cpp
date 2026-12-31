@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "core/error.h"
+#include "engine/engine_backend.h"
 
 namespace axd::spec {
 
@@ -484,12 +485,14 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   c1_ewma_init_ = true;
 
   if (use_dflash_batched_) {
-    target_.configure_target_taps(
+    engine::configure_engine_slot_target_taps(
+        target_,
         dflash_drafter_->spec().target_layer_ids,
-        [this](const uint16_t* d_taps, int start_pos, int n_tok) {
-          dflash_drafter_->ingest_slot_contiguous_taps(active_tap_slot_, d_taps, start_pos, n_tok);
+        [this](int slot_id, const uint16_t* d_taps, int start_pos, int n_tok) {
+          dflash_drafter_->ingest_slot_contiguous_taps(slot_id, d_taps, start_pos, n_tok);
           dflash_drafter_->sync_stream();
-        });
+        },
+        0);
   }
 
   worker_ = std::thread([this]() { worker_loop(); });
@@ -917,12 +920,14 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
 
     // Re-bind scheduler tap callback if needed (generate_speculative overwrote it for slot 0)
     if (use_dflash_batched_) {
-      target_.configure_target_taps(
+      engine::configure_engine_slot_target_taps(
+          target_,
           dflash_drafter_->spec().target_layer_ids,
-          [this](const uint16_t* d_taps, int start_pos, int n_tok) {
-            dflash_drafter_->ingest_slot_contiguous_taps(active_tap_slot_, d_taps, start_pos, n_tok);
+          [this](int slot_id, const uint16_t* d_taps, int start_pos, int n_tok) {
+            dflash_drafter_->ingest_slot_contiguous_taps(slot_id, d_taps, start_pos, n_tok);
             dflash_drafter_->sync_stream();
-          });
+          },
+          0);
     }
 
     {
@@ -1162,7 +1167,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;
               const int first_draft_pos = static_cast<int>(prompt_span.size());
-              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
+              if ((aligned > best_df_shared || (aligned == best_df_shared && j == chosen_sid)) &&
+                  dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
                 best_df_shared = aligned;
                 best_donor = j;
               }
@@ -1221,6 +1227,15 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       slot.res.spec.reused_prefix_tokens = shared;
       slot.committed_tokens.assign(slot.req.prompt_tokens.begin(),
                                    slot.req.prompt_tokens.begin() + shared);
+      if (use_dflash_batched_) {
+        const int swa_tail_keep = dflash_drafter_->swa_tail_keep_tokens();
+        const int prompt_len = static_cast<int>(slot.req.prompt_tokens.size());
+        const int min_tap_pos =
+            (swa_tail_keep > 0 && prompt_len > swa_tail_keep)
+                ? std::max(shared, prompt_len - swa_tail_keep)
+                : 0;
+        engine::set_engine_slot_prefill_tap_min_pos(target_, chosen_sid, min_tap_pos);
+      }
       slot.phase = SlotPhase::Prefilling;
       if (slot.req.on_admit) {
         slot.req.on_admit(static_cast<int>(slot.req.prompt_tokens.size()), shared);
@@ -1548,24 +1563,40 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
 
     // Queue Batched DFlash-2 tap ingestion asynchronously on DFlash stream before host sampling/emission!
     if (use_dflash_batched_ && target_.tap_buffer_bf16() != nullptr) {
+      const int swa_tail_keep = dflash_drafter_->swa_tail_keep_tokens();
       std::vector<BatchTapIngestItem> tap_items;
       tap_items.reserve(slices.size());
       int tok_off = 0;
       for (size_t i = 0; i < slices.size(); ++i) {
         const int mc = static_cast<int>(slices[i].tokens.size());
-        BatchTapIngestItem ti{};
-        ti.slot_id = slices[i].slot_id;
-        ti.start_pos = slice_cursor_before[i];
-        ti.row_indices.resize(static_cast<size_t>(mc));
-        for (int j = 0; j < mc; ++j) ti.row_indices[static_cast<size_t>(j)] = tok_off + j;
-        tap_items.push_back(std::move(ti));
+        const int sid = slices[i].slot_id;
+        const auto& s_ref = slots_[static_cast<size_t>(sid)];
+        const int prompt_len = static_cast<int>(s_ref.req.prompt_tokens.size());
+        const int min_tap_pos =
+            (swa_tail_keep > 0 && prompt_len > swa_tail_keep)
+                ? std::max(s_ref.reused_prefix, prompt_len - swa_tail_keep)
+                : 0;
+        const int start_p = slice_cursor_before[i];
+        const int skip_j = (min_tap_pos > start_p) ? std::min(mc, min_tap_pos - start_p) : 0;
+        if (skip_j < mc) {
+          BatchTapIngestItem ti{};
+          ti.slot_id = sid;
+          ti.start_pos = start_p + skip_j;
+          ti.row_indices.resize(static_cast<size_t>(mc - skip_j));
+          for (int j = skip_j; j < mc; ++j) {
+            ti.row_indices[static_cast<size_t>(j - skip_j)] = tok_off + j;
+          }
+          tap_items.push_back(std::move(ti));
+        }
         tok_off += mc;
       }
-      const auto tt0 = std::chrono::steady_clock::now();
-      dflash_drafter_->ingest_batch_indexed_taps(target_.tap_buffer_bf16(), tap_items, /*sync_after=*/false);
-      dflash_ingest_pending_ = true;
-      const auto tt1 = std::chrono::steady_clock::now();
-      prof_tap_ms_ += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+      if (!tap_items.empty()) {
+        const auto tt0 = std::chrono::steady_clock::now();
+        dflash_drafter_->ingest_batch_indexed_taps(target_.tap_buffer_bf16(), tap_items, /*sync_after=*/false);
+        dflash_ingest_pending_ = true;
+        const auto tt1 = std::chrono::steady_clock::now();
+        prof_tap_ms_ += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+      }
     }
 
     int logit_row = 0;

@@ -34,6 +34,20 @@
 #include "arch/hopper/hopper_kernels.h"
 #include "arch/hopper/hopper_pdl.cuh"
 #define AXD_PDL_RESTRICT CX_PDL_RESTRICT
+namespace vx::arch::hopper {
+void prealloc_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+void release_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+int hopper_compute_paged_decode_gqa_splits(
+    int dev,
+    bool is_batched,
+    bool has_device_prefix_len,
+    int n_seqs,
+    int prefix_len,
+    int n_head,
+    int n_head_kv,
+    bool is_sliding,
+    int sliding_window);
+}  // namespace vx::arch::hopper
 #else
 #define AXD_PDL_RESTRICT __restrict__
 #endif
@@ -8602,11 +8616,24 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
 
 inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks, int max_prefix_len,
                                       int n_head, int n_head_kv, int head_dim,
-                                      bool is_sliding, int sliding_window) {
+                                      bool is_sliding, int sliding_window,
+                                      bool has_tree_mask = false) {
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
   const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_sms = ginfo.sms;
   const int cached_max_smem = ginfo.max_smem;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!has_tree_mask && cached_cc_full == 90 && head_dim == 128 &&
+      n_seqs >= 1 && max_seq_toks == 1 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+    const int dev = vx::gpu::current_device_ordinal();
+    const int hs = vx::arch::hopper::hopper_compute_paged_decode_gqa_splits(
+        dev, /*is_batched=*/true, /*has_device_prefix_len=*/false,
+        n_seqs, max_prefix_len, n_head, n_head_kv, is_sliding, sliding_window);
+    if (hs > 0) return hs;
+  }
+#else
+  (void)has_tree_mask;
+#endif
   const bool d_ok = (head_dim == 128) ||
                     (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) ||
                     (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem)));
@@ -8866,7 +8893,8 @@ inline void launch_flash_attention_batch(
     const int kBQ = (head_dim == 512) ? 32 : 64;
     const int tiles_per_seq = (max_seq_toks * gqa + kBQ - 1) / kBQ;
     const int want_splits = compute_flash_batch_splits(
-        total_M, n_seqs, max_seq_toks, max_prefix_len, n_head, n_head_kv, head_dim, is_sliding, sliding_window);
+        total_M, n_seqs, max_seq_toks, max_prefix_len, n_head, n_head_kv, head_dim, is_sliding, sliding_window,
+        /*has_tree_mask=*/(d_tree_mask != nullptr || defer_combine != nullptr));
     int n_splits = 1;
     FlashSpecScratch sc{};
     if (want_splits > 1) {

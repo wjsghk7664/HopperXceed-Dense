@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 
@@ -3116,10 +3117,23 @@ void TagOutputStreamParser::push_token(int32_t tok_id, const ThinkSpecialIds& id
                                        MuseParsedChunk& out) {
   out = MuseParsedChunk{};
   std::string_view special;
-  if (ids.think_open >= 0 && tok_id == ids.think_open) special = "<think>";
-  else if (ids.think_close >= 0 && tok_id == ids.think_close) special = "</think>";
-  else if (ids.thought_open >= 0 && tok_id == ids.thought_open) special = "<thought>";
-  else if (ids.thought_close >= 0 && tok_id == ids.thought_close) special = "</thought>";
+  if (parse_think_tags_) {
+    if (ids.think_open >= 0 && tok_id == ids.think_open) special = "<think>";
+    else if (ids.think_close >= 0 && tok_id == ids.think_close) special = "</think>";
+    else if (ids.thought_open >= 0 && tok_id == ids.thought_open) special = "<thought>";
+    else if (ids.thought_close >= 0 && tok_id == ids.thought_close) special = "</thought>";
+  }
+  if (special.empty() && tools_enabled_) {
+    if (ids.tool_call_open >= 0 && tok_id == ids.tool_call_open) special = "<tool_call>";
+    else if (ids.tool_call_close >= 0 && tok_id == ids.tool_call_close) special = "</tool_call>";
+    else if (ids.tool_call_start >= 0 && tok_id == ids.tool_call_start) special = "<tool_call>";
+    else if (ids.tool_call_end >= 0 && tok_id == ids.tool_call_end) special = "</tool_call>";
+    else if (ids.tool_call_pipe_open >= 0 && tok_id == ids.tool_call_pipe_open) {
+      special = (state_ == State::ToolCall && ids.tool_call_pipe_close < 0) ? "</tool_call>" : "<tool_call>";
+    } else if (ids.tool_call_pipe_close >= 0 && tok_id == ids.tool_call_pipe_close) {
+      special = "</tool_call>";
+    }
+  }
   if (!special.empty()) {
     const std::string pre = dec.flush();
     if (!pre.empty()) buf_.append(pre);
@@ -4270,98 +4284,8 @@ void extract_message_content(const JsonValue* content_val,
   }
 }
 
-// Exact emitted token ID tracker for `vx_return_token_ids` supporting multi-byte UTF-8 pieces,
-// stop-sequence holdback/trimming, reasoning/tool-call channels, and streaming `delta_token_ids`.
-struct TokenIdTracker {
-  struct TokOff {
-    int32_t id = 0;
-    size_t byte_off = 0;
-    bool direct = false;
-  };
-  bool enabled = false;
-  bool has_stops = false;
-  bool stopped = false;
-  size_t fed_bytes = 0;
-  size_t emitted_bytes = 0;
-  std::deque<TokOff> pending_offsets;
-  std::vector<int32_t> pending_utf8;
-  std::vector<int32_t> acc_ids;
-
-  TokenIdTracker(bool en, bool stops_active) : enabled(en), has_stops(stops_active) {}
-
-  void note_direct_token(int32_t tid) {
-    if (!enabled || stopped) return;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, emitted_bytes, true});
-    }
-    pending_utf8.clear();
-    pending_offsets.push_back(TokOff{tid, emitted_bytes, true});
-  }
-
-  void note_pending_piece_token(int32_t tid) {
-    if (!enabled || stopped) return;
-    pending_utf8.push_back(tid);
-  }
-
-  void note_fed_text_token(int32_t tid, size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, off, false});
-    }
-    pending_utf8.clear();
-    pending_offsets.push_back(TokOff{tid, off, false});
-    fed_bytes += piece_bytes;
-  }
-
-  void note_flushed_utf8_fed(size_t piece_bytes) {
-    if (!enabled || stopped) return;
-    const size_t off = fed_bytes;
-    for (int32_t pid : pending_utf8) {
-      pending_offsets.push_back(TokOff{pid, off, false});
-    }
-    pending_utf8.clear();
-    fed_bytes += piece_bytes;
-  }
-
-  void advance_emitted(size_t n_bytes) {
-    if (!enabled) return;
-    emitted_bytes += n_bytes;
-  }
-
-  void mark_stopped() {
-    if (!enabled) return;
-    stopped = true;
-    while (!pending_offsets.empty() && !pending_offsets.back().direct &&
-           pending_offsets.back().byte_off >= emitted_bytes) {
-      pending_offsets.pop_back();
-    }
-    pending_utf8.clear();
-  }
-
-  std::vector<int32_t> drain_confirmed(bool include_unrouted_tail = false) {
-    std::vector<int32_t> out;
-    if (!enabled) return out;
-    while (!pending_offsets.empty() &&
-           (pending_offsets.front().direct ||
-            pending_offsets.front().byte_off < emitted_bytes ||
-            (!has_stops && !stopped) ||
-            (include_unrouted_tail && !stopped))) {
-      const int32_t tid = pending_offsets.front().id;
-      pending_offsets.pop_front();
-      acc_ids.push_back(tid);
-      out.push_back(tid);
-    }
-    if (include_unrouted_tail && !stopped && !pending_utf8.empty()) {
-      for (int32_t pid : pending_utf8) {
-        acc_ids.push_back(pid);
-        out.push_back(pid);
-      }
-      pending_utf8.clear();
-    }
-    return out;
-  }
-};
+using TrackedLogprob = TrackedLogprobT<spec::TokenLogprobInfo>;
+using LogprobTracker = LogprobTrackerT<spec::TokenLogprobInfo>;
 
 bool parse_sampling_params(const JsonValue& body,
                            spec::SpecConfig& scfg,
@@ -6898,6 +6822,17 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
       cres, err, {}, &chat_status, nullptr, {}, {}, &err_code, &stream_q);
   if (!ok) {
     if (!hdr_sent) return send_oll_err(chat_status, err, err_code);
+    if (!stream_disc.load(std::memory_order_acquire) && err != "client disconnected") {
+      if (flush_stream_queue_now(csock, stream_q, stream_disc)) {
+        vx::JsonWriter ejw;
+        ejw.begin_object();
+        ejw.key("error").value(err.empty() ? std::string("Inference failed") : err);
+        ejw.end_object();
+        const std::string err_line = ejw.str() + "\n";
+        const bool sent = send_sse_chunk(csock, err_line, chunked) && finish_sse_chunked(csock, chunked);
+        return sent && chunked;
+      }
+    }
     return false;
   }
   if (!ensure_hdr() || !flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
@@ -6981,6 +6916,17 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
       cres, err, {}, &chat_status, nullptr, {}, {}, &err_code, &stream_q);
   if (!ok) {
     if (!hdr_sent) return send_gen_err(chat_status, err, err_code);
+    if (!stream_disc.load(std::memory_order_acquire) && err != "client disconnected") {
+      if (flush_stream_queue_now(csock, stream_q, stream_disc)) {
+        vx::JsonWriter ejw;
+        ejw.begin_object();
+        ejw.key("error").value(err.empty() ? std::string("Inference failed") : err);
+        ejw.end_object();
+        const std::string err_line = ejw.str() + "\n";
+        const bool sent = send_sse_chunk(csock, err_line, chunked) && finish_sse_chunked(csock, chunked);
+        return sent && chunked;
+      }
+    }
     return false;
   }
   if (!ensure_hdr() || !flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
@@ -7873,9 +7819,9 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   };
 
   auto send_sse_delta = [&](int choice_idx, std::string_view field_name, std::string_view text,
-                            const spec::TokenLogprobInfo* lp,
+                            std::span<const TrackedLogprob> delta_lps = {},
                             std::span<const int32_t> delta_tok_ids = {}) -> bool {
-    if (text.empty() && delta_tok_ids.empty()) return true;
+    if (text.empty() && delta_tok_ids.empty() && (!want_logprobs || delta_lps.empty())) return true;
     std::lock_guard<std::mutex> slk(sse_mu);
     if (!ensure_sse_headers_locked()) return false;
     vx::JsonWriter jw;
@@ -7890,10 +7836,12 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     jw.key("delta").begin_object();
     if (!text.empty()) jw.key(field_name).value(text);
     jw.end_object();
-    if (want_logprobs && lp != nullptr) {
+    if (want_logprobs && !delta_lps.empty()) {
       jw.key("logprobs").begin_object();
       jw.key("content").begin_array();
-      write_chat_token_logprob_item(jw, tok, *lp);
+      for (const auto& lpi : delta_lps) {
+        write_chat_token_logprob_item(jw, tok, lpi.info);
+      }
       jw.end_array();
       jw.end_object();
     }
@@ -7920,16 +7868,17 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     std::string acc_content;
     std::string acc_reasoning;
     std::vector<ToolCall> acc_tool_calls;
-    std::vector<spec::TokenLogprobInfo> acc_logprobs;
     tok::StreamDecoder content_dec;
     StopSequenceFilter stop_filter;
     TokenIdTracker tok_tracker;
+    LogprobTracker lp_tracker;
     std::unique_ptr<MuseOutputStreamParser> muse_parser;
     std::unique_ptr<Gemma4OutputStreamParser> gemma4_parser;
     std::unique_ptr<TagOutputStreamParser> tag_parser;
 
-    ChoiceState(const tok::Tokenizer& tk, const std::vector<std::string>& stops, bool track_tids)
-        : content_dec(tk), stop_filter(stops), tok_tracker(track_tids, !stops.empty()) {}
+    ChoiceState(const tok::Tokenizer& tk, const std::vector<std::string>& stops, bool track_tids, bool track_lps)
+        : content_dec(tk), stop_filter(stops), tok_tracker(track_tids, !stops.empty()),
+          lp_tracker(track_lps, !stops.empty()) {}
   };
 
   auto emit_choice_tool_calls = [&](ChoiceState& cs, std::vector<ToolCall>& parsed_tcs) -> bool {
@@ -8002,7 +7951,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   const bool parse_think_tags = (!is_muse && !is_gemma4 && !buffer_non_muse_forced_tool) &&
                                 (!grammar || tools_active || enable_thinking);
   for (int ci = 0; ci < n_choices; ++ci) {
-    auto cs = std::make_unique<ChoiceState>(tok, stop_seqs, return_token_ids);
+    auto cs = std::make_unique<ChoiceState>(tok, stop_seqs, return_token_ids, want_logprobs);
     cs->index = ci;
     if (is_muse) {
       cs->muse_parser = std::make_unique<MuseOutputStreamParser>(
@@ -8066,20 +8015,23 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     };
     breq.on_token = [&rt, csp, stream, buffer_non_muse_forced_tool, &fmt_opts,
                      &send_sse_delta, &emit_choice_tool_calls](int32_t tok_id, const spec::TokenLogprobInfo* lp) -> bool {
-      if (lp) csp->acc_logprobs.push_back(*lp);
       auto dispatch_parsed = [&](MuseParsedChunk& chunk) -> bool {
         if (!chunk.content_delta.empty()) {
           csp->tok_tracker.note_fed_text_token(tok_id, chunk.content_delta.size());
+          csp->lp_tracker.note_fed_text(lp, chunk.content_delta.size());
         } else if (!chunk.reasoning_delta.empty() || !chunk.tool_calls.empty()) {
           csp->tok_tracker.note_direct_token(tok_id);
+          csp->lp_tracker.note_direct(lp);
         } else {
           csp->tok_tracker.note_pending_piece_token(tok_id);
+          csp->lp_tracker.note_pending_piece(lp);
         }
         if (!chunk.reasoning_delta.empty()) {
           csp->reasoning_tokens += 1;
           csp->acc_reasoning += chunk.reasoning_delta;
           const auto dtids = chunk.content_delta.empty() ? csp->tok_tracker.drain_confirmed(false) : std::vector<int32_t>{};
-          if (stream && !send_sse_delta(csp->index, "reasoning_content", chunk.reasoning_delta, lp, dtids)) return false;
+          const auto dlps = chunk.content_delta.empty() ? csp->lp_tracker.drain_direct() : std::vector<TrackedLogprob>{};
+          if (stream && !send_sse_delta(csp->index, "reasoning_content", chunk.reasoning_delta, dlps, dtids)) return false;
         }
         if (!chunk.content_delta.empty()) {
           std::string emit_chunk;
@@ -8087,11 +8039,14 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
           if (!emit_chunk.empty()) {
             csp->acc_content += emit_chunk;
             csp->tok_tracker.advance_emitted(emit_chunk.size());
+            csp->lp_tracker.advance_emitted(emit_chunk.size());
             const auto dtids = csp->tok_tracker.drain_confirmed(false);
-            if (stream && !send_sse_delta(csp->index, "content", emit_chunk, lp, dtids)) return false;
+            const auto dlps = csp->lp_tracker.drain_confirmed_content();
+            if (stream && !send_sse_delta(csp->index, "content", emit_chunk, dlps, dtids)) return false;
           }
           if (matched_stop) {
             csp->tok_tracker.mark_stopped();
+            csp->lp_tracker.mark_stopped();
             return false;
           }
         }
@@ -8100,9 +8055,12 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
           if (!held.empty()) {
             csp->acc_content += held;
             csp->tok_tracker.advance_emitted(held.size());
+            csp->lp_tracker.advance_emitted(held.size());
             const auto dtids = csp->tok_tracker.drain_confirmed(false);
-            if (stream && !send_sse_delta(csp->index, "content", held, nullptr, dtids)) return false;
+            const auto dlps = csp->lp_tracker.drain_confirmed_content();
+            if (stream && !send_sse_delta(csp->index, "content", held, dlps, dtids)) return false;
           }
+          (void)csp->lp_tracker.drain_direct();
           if (!emit_choice_tool_calls(*csp, chunk.tool_calls)) return false;
           if (!fmt_opts.parallel_tool_calls && !csp->acc_tool_calls.empty()) {
             csp->stopped_on_single_tool = true;
@@ -8130,23 +8088,28 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       const std::string piece = csp->content_dec.push(tok_id, /*skip_special=*/true);
       if (piece.empty()) {
         csp->tok_tracker.note_pending_piece_token(tok_id);
+        csp->lp_tracker.note_pending_piece(lp);
         return true;
       }
       csp->tok_tracker.note_fed_text_token(tok_id, piece.size());
+      csp->lp_tracker.note_fed_text(lp, piece.size());
       std::string emit_chunk;
       const bool matched_stop = csp->stop_filter.push(piece, emit_chunk);
       if (!emit_chunk.empty()) {
         csp->acc_content += emit_chunk;
         csp->tok_tracker.advance_emitted(emit_chunk.size());
+        csp->lp_tracker.advance_emitted(emit_chunk.size());
+        const auto dlps = csp->lp_tracker.drain_confirmed_content();
         if (!stream || !buffer_non_muse_forced_tool) {
           const auto dtids = csp->tok_tracker.drain_confirmed(false);
-          if (stream && !send_sse_delta(csp->index, "content", emit_chunk, lp, dtids)) {
+          if (stream && !send_sse_delta(csp->index, "content", emit_chunk, dlps, dtids)) {
             return false;
           }
         }
       }
       if (matched_stop) {
         csp->tok_tracker.mark_stopped();
+        csp->lp_tracker.mark_stopped();
         return false;
       }
       return true;
@@ -8169,17 +8132,34 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
 
   for (int ci = 0; ci < n_choices; ++ci) {
     if (!results[static_cast<size_t>(ci)].error.empty()) {
+      const auto& jr = results[static_cast<size_t>(ci)];
+      const bool is_503 = (jr.http_status == 503 || is_capacity_503_error(jr.error));
+      const std::string err_msg = is_503 ? jr.error : ("Inference failed: " + jr.error);
       if (!sse_headers_sent) {
-        const auto& jr = results[static_cast<size_t>(ci)];
-        const bool is_503 = (jr.http_status == 503 || is_capacity_503_error(jr.error));
         return send_json_error_impl(sock_handle,
                                     is_503 ? 503 : 500,
                                     is_503 ? "Service Unavailable" : "Internal Server Error",
-                                    is_503 ? jr.error : ("Inference failed: " + jr.error),
+                                    err_msg,
                                     keep_alive,
                                     "server_error",
                                     is_503 ? "server_overloaded" : "",
                                     is_503 ? "Retry-After: 2\r\n" : "");
+      }
+      if (!client_disconnected.load(std::memory_order_acquire)) {
+        (void)flush_stream_queue_now(csock, stream_q, client_disconnected);
+        if (!client_disconnected.load(std::memory_order_acquire)) {
+          vx::JsonWriter ejw;
+          ejw.begin_object();
+          ejw.key("error").begin_object();
+          ejw.key("message").value(err_msg);
+          ejw.key("type").value("server_error");
+          if (is_503) ejw.key("code").value("server_overloaded");
+          ejw.end_object();
+          ejw.end_object();
+          const bool sent = send_sse_chunk(csock, "data: " + ejw.str() + "\n\ndata: [DONE]\n\n", sse_chunked) &&
+                            finish_sse_chunked(csock, sse_chunked);
+          return sent && sse_chunked;
+        }
       }
       return false;
     }
@@ -8190,6 +8170,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   int total_reasoning_tokens = 0;
   std::vector<std::string_view> finish_reasons(static_cast<size_t>(n_choices), "stop");
   std::vector<std::vector<int32_t>> final_stream_tids(static_cast<size_t>(n_choices));
+  std::vector<std::vector<TrackedLogprob>> final_stream_lps(static_cast<size_t>(n_choices));
   for (int ci = 0; ci < n_choices; ++ci) {
     auto& cs = *choices[static_cast<size_t>(ci)];
     const auto& res = results[static_cast<size_t>(ci)].spec;
@@ -8198,27 +8179,36 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       if (!tail.reasoning_delta.empty()) {
         cs.acc_reasoning += tail.reasoning_delta;
         const auto dtids = tail.content_delta.empty() ? cs.tok_tracker.drain_confirmed(false) : std::vector<int32_t>{};
-        if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "reasoning_content", tail.reasoning_delta, nullptr, dtids);
+        const auto dlps = tail.content_delta.empty() ? cs.lp_tracker.drain_direct() : std::vector<TrackedLogprob>{};
+        if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "reasoning_content", tail.reasoning_delta, dlps, dtids);
       }
       if (!tail.content_delta.empty()) {
         cs.tok_tracker.note_flushed_utf8_fed(tail.content_delta.size());
+        cs.lp_tracker.note_flushed_utf8_fed(tail.content_delta.size());
         std::string emit_tail;
         const bool matched = cs.stop_filter.push(tail.content_delta, emit_tail);
         if (!emit_tail.empty()) {
           cs.acc_content += emit_tail;
           cs.tok_tracker.advance_emitted(emit_tail.size());
+          cs.lp_tracker.advance_emitted(emit_tail.size());
           const auto dtids = cs.tok_tracker.drain_confirmed(false);
-          if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "content", emit_tail, nullptr, dtids);
+          const auto dlps = cs.lp_tracker.drain_confirmed_content();
+          if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "content", emit_tail, dlps, dtids);
         }
-        if (matched) cs.tok_tracker.mark_stopped();
+        if (matched) {
+          cs.tok_tracker.mark_stopped();
+          cs.lp_tracker.mark_stopped();
+        }
       }
       if (flush_stop) {
         const std::string held_tail = cs.stop_filter.flush();
         if (!held_tail.empty()) {
           cs.acc_content += held_tail;
           cs.tok_tracker.advance_emitted(held_tail.size());
+          cs.lp_tracker.advance_emitted(held_tail.size());
           const auto dtids = cs.tok_tracker.drain_confirmed(false);
-          if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "content", held_tail, nullptr, dtids);
+          const auto dlps = cs.lp_tracker.drain_confirmed_content();
+          if (stream && !client_disconnected.load()) (void)send_sse_delta(ci, "content", held_tail, dlps, dtids);
         }
       }
       if (!tail.tool_calls.empty() && !client_disconnected.load()) {
@@ -8251,28 +8241,36 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       const std::string ctail = cs.content_dec.flush(truncated);
       if (!ctail.empty()) {
         cs.tok_tracker.note_flushed_utf8_fed(ctail.size());
+        cs.lp_tracker.note_flushed_utf8_fed(ctail.size());
         std::string emit_tail;
         const bool matched = cs.stop_filter.push(ctail, emit_tail);
         if (!emit_tail.empty()) {
           cs.acc_content += emit_tail;
           cs.tok_tracker.advance_emitted(emit_tail.size());
+          cs.lp_tracker.advance_emitted(emit_tail.size());
+          const auto dlps = cs.lp_tracker.drain_confirmed_content();
           if (!stream || !buffer_non_muse_forced_tool) {
             const auto dtids = cs.tok_tracker.drain_confirmed(false);
             if (stream && !client_disconnected.load()) {
-              (void)send_sse_delta(ci, "content", emit_tail, nullptr, dtids);
+              (void)send_sse_delta(ci, "content", emit_tail, dlps, dtids);
             }
           }
         }
-        if (matched) cs.tok_tracker.mark_stopped();
+        if (matched) {
+          cs.tok_tracker.mark_stopped();
+          cs.lp_tracker.mark_stopped();
+        }
       }
       const std::string held_tail = cs.stop_filter.flush();
       if (!held_tail.empty()) {
         cs.acc_content += held_tail;
         cs.tok_tracker.advance_emitted(held_tail.size());
+        cs.lp_tracker.advance_emitted(held_tail.size());
+        const auto dlps = cs.lp_tracker.drain_confirmed_content();
         if (!stream || !buffer_non_muse_forced_tool) {
           const auto dtids = cs.tok_tracker.drain_confirmed(false);
           if (stream && !client_disconnected.load()) {
-            (void)send_sse_delta(ci, "content", held_tail, nullptr, dtids);
+            (void)send_sse_delta(ci, "content", held_tail, dlps, dtids);
           }
         }
       }
@@ -8289,6 +8287,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     }
 
     final_stream_tids[static_cast<size_t>(ci)] = cs.tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
+    final_stream_lps[static_cast<size_t>(ci)] = cs.lp_tracker.drain_unrouted_tail();
 
     const int comp_toks = std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
     total_completion_tokens += comp_toks;
@@ -8371,6 +8370,15 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         jw.begin_object();
         jw.key("index").value(ci);
         jw.key("delta").begin_object().end_object();
+        if (want_logprobs && !final_stream_lps[static_cast<size_t>(ci)].empty()) {
+          jw.key("logprobs").begin_object();
+          jw.key("content").begin_array();
+          for (const auto& lpi : final_stream_lps[static_cast<size_t>(ci)]) {
+            write_chat_token_logprob_item(jw, tok, lpi.info);
+          }
+          jw.end_array();
+          jw.end_object();
+        }
         if (return_token_ids && !final_stream_tids[static_cast<size_t>(ci)].empty()) {
           jw.key("delta_token_ids").begin_array();
           for (int32_t tid : final_stream_tids[static_cast<size_t>(ci)]) jw.value(tid);
@@ -8442,8 +8450,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     if (want_logprobs) {
       jw.key("logprobs").begin_object();
       jw.key("content").begin_array();
-      for (const auto& lpi : cs.acc_logprobs) {
-        write_chat_token_logprob_item(jw, tok, lpi);
+      for (const auto& lpi : cs.lp_tracker.acc) {
+        write_chat_token_logprob_item(jw, tok, lpi.info);
       }
       jw.end_array();
       jw.end_object();
@@ -8620,7 +8628,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   std::atomic<bool> client_disconnected{false};
 
   auto send_text_sse = [&](int choice_idx, std::string_view text, std::string_view finish_r,
-                           const spec::TokenLogprobInfo* lp = nullptr, int text_offset = 0,
+                           std::span<const TrackedLogprob> delta_lps = {},
                            std::span<const int32_t> delta_tok_ids = {}) -> bool {
     std::lock_guard<std::mutex> slk(sse_mu);
     if (client_disconnected.load(std::memory_order_acquire) || stream_q.is_cancelled()) return false;
@@ -8651,18 +8659,26 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     jw.begin_object();
     jw.key("index").value(choice_idx);
     jw.key("text").value(text);
-    if (want_logprobs && lp != nullptr) {
+    if (want_logprobs && !delta_lps.empty()) {
       jw.key("logprobs").begin_object();
-      jw.key("tokens").begin_array().value(tok.token_to_bytes(lp->token_id)).end_array();
-      jw.key("token_logprobs").begin_array().value(static_cast<double>(lp->logprob)).end_array();
-      jw.key("top_logprobs").begin_array();
-      jw.begin_object();
-      for (const auto& t : lp->top_logprobs) {
-        jw.key(tok.token_to_bytes(t.id)).value(static_cast<double>(t.logprob));
-      }
-      jw.end_object();
+      jw.key("tokens").begin_array();
+      for (const auto& lpi : delta_lps) jw.value(tok.token_to_bytes(lpi.info.token_id));
       jw.end_array();
-      jw.key("text_offset").begin_array().value(text_offset).end_array();
+      jw.key("token_logprobs").begin_array();
+      for (const auto& lpi : delta_lps) jw.value(static_cast<double>(lpi.info.logprob));
+      jw.end_array();
+      jw.key("top_logprobs").begin_array();
+      for (const auto& lpi : delta_lps) {
+        jw.begin_object();
+        for (const auto& t : lpi.info.top_logprobs) {
+          jw.key(tok.token_to_bytes(t.id)).value(static_cast<double>(t.logprob));
+        }
+        jw.end_object();
+      }
+      jw.end_array();
+      jw.key("text_offset").begin_array();
+      for (const auto& lpi : delta_lps) jw.value(lpi.text_offset);
+      jw.end_array();
       jw.end_object();
     } else {
       jw.key("logprobs").null();
@@ -8687,13 +8703,13 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   struct TextChoiceCtx {
     int index = 0;
     std::string acc_text;
-    std::vector<spec::TokenLogprobInfo> acc_logprobs;
-    std::vector<int> text_offsets;
     tok::StreamDecoder dec;
     StopSequenceFilter stop_filter;
     TokenIdTracker tok_tracker;
-    TextChoiceCtx(const tok::Tokenizer& tk, const std::vector<std::string>& stops, bool track_tids)
-        : dec(tk), stop_filter(stops), tok_tracker(track_tids, !stops.empty()) {}
+    LogprobTracker lp_tracker;
+    TextChoiceCtx(const tok::Tokenizer& tk, const std::vector<std::string>& stops, bool track_tids, bool track_lps)
+        : dec(tk), stop_filter(stops), tok_tracker(track_tids, !stops.empty()),
+          lp_tracker(track_lps, !stops.empty()) {}
   };
 
   std::vector<std::unique_ptr<TextChoiceCtx>> ctxs;
@@ -8707,7 +8723,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     const int avail = rt.max_context() - static_cast<int>(pids.size()) - 16;
     const int req_max = std::min(max_tokens, avail);
     for (int ni = 0; ni < n_per_prompt; ++ni, ++g_idx) {
-      auto ctx = std::make_unique<TextChoiceCtx>(tok, stop_seqs, return_token_ids);
+      auto ctx = std::make_unique<TextChoiceCtx>(tok, stop_seqs, return_token_ids, want_logprobs);
       ctx->index = g_idx;
       TextChoiceCtx* ctxp = ctx.get();
       ctxs.push_back(std::move(ctx));
@@ -8745,32 +8761,33 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
         }
         return false;
       };
-      breq.on_token = [ctxp, stream, return_token_ids, &send_text_sse](int32_t tok_id, const spec::TokenLogprobInfo* lp) -> bool {
-        const int tok_off = static_cast<int>(ctxp->acc_text.size());
-        if (lp) {
-          ctxp->text_offsets.push_back(tok_off);
-          ctxp->acc_logprobs.push_back(*lp);
-        }
+      breq.on_token = [ctxp, stream, return_token_ids, want_logprobs, &send_text_sse](int32_t tok_id, const spec::TokenLogprobInfo* lp) -> bool {
         const std::string piece = ctxp->dec.push(tok_id, /*skip_special=*/true);
         if (piece.empty()) {
           ctxp->tok_tracker.note_pending_piece_token(tok_id);
-          if (stream && return_token_ids && !ctxp->tok_tracker.has_stops) {
+          ctxp->lp_tracker.note_pending_piece(lp);
+          if (stream && !ctxp->tok_tracker.has_stops && (return_token_ids || want_logprobs)) {
             const auto dtids = ctxp->tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
-            if (!dtids.empty() && !send_text_sse(ctxp->index, "", "", lp, tok_off, dtids)) return false;
+            const auto dlps = ctxp->lp_tracker.drain_unrouted_tail();
+            if ((!dtids.empty() || !dlps.empty()) && !send_text_sse(ctxp->index, "", "", dlps, dtids)) return false;
           }
           return true;
         }
         ctxp->tok_tracker.note_fed_text_token(tok_id, piece.size());
+        ctxp->lp_tracker.note_fed_text(lp, piece.size());
         std::string emit_chunk;
         const bool matched_stop = ctxp->stop_filter.push(piece, emit_chunk);
         if (!emit_chunk.empty()) {
           ctxp->acc_text += emit_chunk;
           ctxp->tok_tracker.advance_emitted(emit_chunk.size());
+          ctxp->lp_tracker.advance_emitted(emit_chunk.size());
           const auto dtids = ctxp->tok_tracker.drain_confirmed(false);
-          if (stream && !send_text_sse(ctxp->index, emit_chunk, "", lp, tok_off, dtids)) return false;
+          const auto dlps = ctxp->lp_tracker.drain_confirmed_content();
+          if (stream && !send_text_sse(ctxp->index, emit_chunk, "", dlps, dtids)) return false;
         }
         if (matched_stop) {
           ctxp->tok_tracker.mark_stopped();
+          ctxp->lp_tracker.mark_stopped();
           return false;
         }
         return true;
@@ -8793,17 +8810,34 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   }
   for (int i = 0; i < total_choices; ++i) {
     if (!results[static_cast<size_t>(i)].error.empty()) {
+      const auto& jr = results[static_cast<size_t>(i)];
+      const bool is_503 = (jr.http_status == 503 || is_capacity_503_error(jr.error));
+      const std::string err_msg = is_503 ? jr.error : ("Inference failed: " + jr.error);
       if (!sse_headers_sent) {
-        const auto& jr = results[static_cast<size_t>(i)];
-        const bool is_503 = (jr.http_status == 503 || is_capacity_503_error(jr.error));
         return send_json_error_impl(sock_handle,
                                     is_503 ? 503 : 500,
                                     is_503 ? "Service Unavailable" : "Internal Server Error",
-                                    is_503 ? jr.error : ("Inference failed: " + jr.error),
+                                    err_msg,
                                     keep_alive,
                                     "server_error",
                                     is_503 ? "server_overloaded" : "",
                                     is_503 ? "Retry-After: 2\r\n" : "");
+      }
+      if (!client_disconnected.load(std::memory_order_acquire)) {
+        (void)flush_stream_queue_now(csock, stream_q, client_disconnected);
+        if (!client_disconnected.load(std::memory_order_acquire)) {
+          vx::JsonWriter ejw;
+          ejw.begin_object();
+          ejw.key("error").begin_object();
+          ejw.key("message").value(err_msg);
+          ejw.key("type").value("server_error");
+          if (is_503) ejw.key("code").value("server_overloaded");
+          ejw.end_object();
+          ejw.end_object();
+          const bool sent = send_sse_chunk(csock, "data: " + ejw.str() + "\n\ndata: [DONE]\n\n", sse_chunked) &&
+                            finish_sse_chunked(csock, sse_chunked);
+          return sent && sse_chunked;
+        }
       }
       return false;
     }
@@ -8813,6 +8847,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   int total_completion_tokens = 0;
   std::vector<std::string_view> finish_reasons(static_cast<size_t>(total_choices), "stop");
   std::vector<std::vector<int32_t>> final_stream_tids(static_cast<size_t>(total_choices));
+  std::vector<std::vector<TrackedLogprob>> final_stream_lps(static_cast<size_t>(total_choices));
   for (int i = 0; i < total_choices; ++i) {
     auto& ctx = *ctxs[static_cast<size_t>(i)];
     const auto& res = results[static_cast<size_t>(i)].spec;
@@ -8820,24 +8855,33 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     const std::string ctail = ctx.dec.flush(truncated);
     if (!ctail.empty()) {
       ctx.tok_tracker.note_flushed_utf8_fed(ctail.size());
+      ctx.lp_tracker.note_flushed_utf8_fed(ctail.size());
       std::string emit_tail;
       const bool matched = ctx.stop_filter.push(ctail, emit_tail);
       if (!emit_tail.empty()) {
         ctx.acc_text += emit_tail;
         ctx.tok_tracker.advance_emitted(emit_tail.size());
+        ctx.lp_tracker.advance_emitted(emit_tail.size());
         const auto dtids = ctx.tok_tracker.drain_confirmed(false);
-        if (stream && !client_disconnected.load()) (void)send_text_sse(i, emit_tail, "", nullptr, 0, dtids);
+        const auto dlps = ctx.lp_tracker.drain_confirmed_content();
+        if (stream && !client_disconnected.load()) (void)send_text_sse(i, emit_tail, "", dlps, dtids);
       }
-      if (matched) ctx.tok_tracker.mark_stopped();
+      if (matched) {
+        ctx.tok_tracker.mark_stopped();
+        ctx.lp_tracker.mark_stopped();
+      }
     }
     const std::string held_tail = ctx.stop_filter.flush();
     if (!held_tail.empty()) {
       ctx.acc_text += held_tail;
       ctx.tok_tracker.advance_emitted(held_tail.size());
+      ctx.lp_tracker.advance_emitted(held_tail.size());
       const auto dtids = ctx.tok_tracker.drain_confirmed(false);
-      if (stream && !client_disconnected.load()) (void)send_text_sse(i, held_tail, "", nullptr, 0, dtids);
+      const auto dlps = ctx.lp_tracker.drain_confirmed_content();
+      if (stream && !client_disconnected.load()) (void)send_text_sse(i, held_tail, "", dlps, dtids);
     }
     final_stream_tids[static_cast<size_t>(i)] = ctx.tok_tracker.drain_confirmed(/*include_unrouted_tail=*/true);
+    final_stream_lps[static_cast<size_t>(i)] = ctx.lp_tracker.drain_unrouted_tail();
     total_completion_tokens += std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
     finish_reasons[static_cast<size_t>(i)] = (res.hit_stop_token || ctx.stop_filter.hit_stop()) ? "stop" : "length";
   }
@@ -8845,7 +8889,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   if (stream) {
     if (client_disconnected.load()) return false;
     for (int i = 0; i < total_choices; ++i) {
-      if (!send_text_sse(i, "", finish_reasons[static_cast<size_t>(i)], nullptr, 0,
+      if (!send_text_sse(i, "", finish_reasons[static_cast<size_t>(i)],
+                         final_stream_lps[static_cast<size_t>(i)],
                          final_stream_tids[static_cast<size_t>(i)])) {
         return false;
       }
@@ -8884,22 +8929,22 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     if (want_logprobs) {
       jw.key("logprobs").begin_object();
       jw.key("tokens").begin_array();
-      for (const auto& lpi : ctx.acc_logprobs) jw.value(tok.token_to_bytes(lpi.token_id));
+      for (const auto& lpi : ctx.lp_tracker.acc) jw.value(tok.token_to_bytes(lpi.info.token_id));
       jw.end_array();
       jw.key("token_logprobs").begin_array();
-      for (const auto& lpi : ctx.acc_logprobs) jw.value(static_cast<double>(lpi.logprob));
+      for (const auto& lpi : ctx.lp_tracker.acc) jw.value(static_cast<double>(lpi.info.logprob));
       jw.end_array();
       jw.key("top_logprobs").begin_array();
-      for (const auto& lpi : ctx.acc_logprobs) {
+      for (const auto& lpi : ctx.lp_tracker.acc) {
         jw.begin_object();
-        for (const auto& t : lpi.top_logprobs) {
+        for (const auto& t : lpi.info.top_logprobs) {
           jw.key(tok.token_to_bytes(t.id)).value(static_cast<double>(t.logprob));
         }
         jw.end_object();
       }
       jw.end_array();
       jw.key("text_offset").begin_array();
-      for (int off : ctx.text_offsets) jw.value(off);
+      for (const auto& lpi : ctx.lp_tracker.acc) jw.value(lpi.text_offset);
       jw.end_array();
       jw.end_object();
     } else {

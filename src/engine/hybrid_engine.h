@@ -48,6 +48,7 @@ struct EngineConfig {
   int paged_kv_pool_tokens = 0; // >0 with max_slots > 1 enables Dynamic Paged KV + Zero-Copy Radix Prefix Sharing
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw
+  bool deterministic = false;   // true = enforce deterministic zero-atomic reduction order (--mode reproducible/exact)
   bool allow_imma = true;       // true = use Volta sm_70 FP16 WMMA or Ampere sm_80+ INT8 IMMA Tensor Core for M >= 8 & Prefill
   bool force_wmma_fp16 = false; // true = force Volta sm_70 FP16 WMMA Tensor Core path even on sm_80+ (for kcheck parity)
   int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
@@ -509,6 +510,9 @@ class HybridDenseEngine {
   DualRankExecutor* tp2_executor() const;
   bool supports_dflash() const;
   const uint16_t* tap_buffer_bf16_rank(int rank) const;
+
+  // Slot-indexed prefill tap delegation (direct `backend_` forwarding, no global registry):
+  EngineBackend* raw_backend() const noexcept { return backend_.get(); }
 
  private:
   std::unique_ptr<EngineBackend> backend_;

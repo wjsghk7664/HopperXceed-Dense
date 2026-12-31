@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -38,6 +39,19 @@
 #include "quant/nvfp4.h"
 
 namespace vx::arch::hopper {
+
+void prealloc_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+void release_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream);
+int hopper_compute_paged_decode_gqa_splits(
+    int dev,
+    bool is_batched,
+    bool has_device_prefix_len,
+    int n_seqs,
+    int prefix_len,
+    int n_head,
+    int n_head_kv,
+    bool is_sliding,
+    int sliding_window);
 
 namespace {
 
@@ -253,24 +267,60 @@ HopperStripBuf get_hopper_strip_scratch(int dev, cudaStream_t stream) {
   return sl.buf;
 }
 
+struct HopperSplitKvEntry {
+  HopperStripBuf buf{};
+  cudaStream_t stream = nullptr;
+  uint64_t last_use = 0;
+};
+
+struct HopperSplitKvDevPool {
+  static constexpr int kMaxSlots = 4;
+  std::mutex mu;
+  HopperSplitKvEntry entries[kMaxSlots]{};
+  uint64_t tick = 0;
+};
+
+HopperSplitKvDevPool& hopper_splitkv_dev_pool(int dev) {
+  static HopperSplitKvDevPool pools[vx::gpu::kMaxDeviceContexts]{};
+  return pools[dev];
+}
+
 HopperStripBuf get_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream) {
   if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) return {};
-  struct Slot {
-    std::mutex mu;
-    HopperStripBuf buf{};
-    bool owner_bound = false;
-    cudaStream_t owner_stream = nullptr;
-  };
-  static Slot slots[vx::gpu::kMaxDeviceContexts]{};
-  auto& sl = slots[dev];
-  std::lock_guard<std::mutex> lk(sl.mu);
-  if (sl.buf.ptr) {
-    return (sl.owner_bound && sl.owner_stream == stream) ? sl.buf : HopperStripBuf{};
+  auto& pool = hopper_splitkv_dev_pool(dev);
+  std::lock_guard<std::mutex> lk(pool.mu);
+  int empty_idx = -1;
+  int lru_idx = 0;
+  uint64_t lru_tick = UINT64_MAX;
+  for (int i = 0; i < HopperSplitKvDevPool::kMaxSlots; ++i) {
+    auto& e = pool.entries[i];
+    if (e.buf.ptr != nullptr && e.stream == stream) {
+      e.last_use = ++pool.tick;
+      return e.buf;
+    }
+    if (e.buf.ptr == nullptr) {
+      if (empty_idx < 0) empty_idx = i;
+    } else if (e.last_use < lru_tick) {
+      lru_tick = e.last_use;
+      lru_idx = i;
+    }
   }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
     (void)cudaGetLastError();
     return {};
+  }
+  if (empty_idx < 0) {
+    // All bounded slots occupied by other streams (e.g. recreated streams after sleep/wake without explicit release):
+    // drain active device work safely without touching destroyed stream handles, then rebind LRU buffer.
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+      (void)cudaGetLastError();
+      return {};
+    }
+    auto& e = pool.entries[lru_idx];
+    e.stream = stream;
+    e.last_use = ++pool.tick;
+    return e.buf;
   }
   size_t free_b = 0, tot_b = 0;
   if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
@@ -284,11 +334,12 @@ HopperStripBuf get_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream) {
     (void)cudaGetLastError();
     return {};
   }
-  sl.buf.ptr = p;
-  sl.buf.bytes = want;
-  sl.owner_bound = true;
-  sl.owner_stream = stream;
-  return sl.buf;
+  auto& e = pool.entries[empty_idx];
+  e.buf.ptr = p;
+  e.buf.bytes = want;
+  e.stream = stream;
+  e.last_use = ++pool.tick;
+  return e.buf;
 }
 
 template <uint8_t CODE_U8>
@@ -758,6 +809,10 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
   int8_t* d_w_s8 = reinterpret_cast<int8_t*>(strip.ptr);
 
   for (int row_off = 0; row_off < N; row_off += max_rows) {
+    auto fail_strip = [&]() -> bool {
+      if (row_off == 0) (void)cudaGetLastError();
+      return false;
+    };
     const int n_strip = std::min(max_rows, N - row_off);
     const int nt_off = row_off >> 4;
     const int nt_strip = n_strip >> 4;
@@ -785,15 +840,15 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
       VX_HOP_FQ2_UP(FQ5P5)
       VX_HOP_FQ2_UP(FQ6)
 #undef VX_HOP_FQ2_UP
-      default: return false;
+      default: return fail_strip();
     }
-    if (!up_ok) return false;
+    if (!up_ok) return fail_strip();
 
     HopperTensorMap tmap_b{};
     if (!tma_encode_tiled_2d(tmap_b, d_w_s8, HopperTmaDataType::Uint8,
                              static_cast<uint64_t>(K), static_cast<uint64_t>(n_strip), static_cast<uint64_t>(K),
                              128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
-      return false;
+      return fail_strip();
     }
 
     const auto gplan256 = plan_hopper_persistent_gemm_bn256(R, n_strip, K, tel.sm_count, env);
@@ -813,7 +868,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -823,7 +878,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     } else if (v2_mode >= 1) {
@@ -839,7 +894,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -849,7 +904,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     } else {
@@ -866,7 +921,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       } else {
         if (!configure_dynamic_smem_once(
@@ -876,7 +931,7 @@ bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
                 tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
                 R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
                 fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-          return false;
+          return fail_strip();
         }
       }
     }
@@ -2976,6 +3031,106 @@ bool hopper_launch_fa3_d128_prefill_impl(
 
 }  // namespace
 
+void prealloc_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream) {
+  if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) return;
+  const auto tel = query_hopper_telemetry(dev);
+  if (!tel.is_hopper_exact()) return;
+  const auto& env = cached_hopper_env_config();
+  if (env.enable_hopper_pack == HopperTriState::Off) return;
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!have_prev || prev_dev != dev) {
+    if (cudaSetDevice(dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+  }
+  (void)get_hopper_fa3_splitkv_scratch(dev, stream);
+  if (have_prev && prev_dev != dev) {
+    (void)cudaSetDevice(prev_dev);
+  }
+}
+
+void release_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream) {
+  if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) return;
+  auto& pool = hopper_splitkv_dev_pool(dev);
+  uint8_t* ptr_to_free = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(pool.mu);
+    for (int i = 0; i < HopperSplitKvDevPool::kMaxSlots; ++i) {
+      auto& e = pool.entries[i];
+      if (e.buf.ptr != nullptr && e.stream == stream) {
+        ptr_to_free = e.buf.ptr;
+        e.buf = {};
+        e.stream = nullptr;
+        e.last_use = 0;
+        break;
+      }
+    }
+  }
+  if (!ptr_to_free) return;
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!have_prev || prev_dev != dev) {
+    (void)cudaSetDevice(dev);
+  }
+  (void)cudaFree(ptr_to_free);
+  (void)cudaGetLastError();
+  if (have_prev && prev_dev != dev) {
+    (void)cudaSetDevice(prev_dev);
+  }
+}
+
+int hopper_compute_paged_decode_gqa_splits(
+    int dev,
+    bool is_batched,
+    bool has_device_prefix_len,
+    int n_seqs,
+    int prefix_len,
+    int n_head,
+    int n_head_kv,
+    bool is_sliding,
+    int sliding_window) {
+  if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts || n_seqs <= 0 ||
+      n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0) {
+    return 0;
+  }
+  const int gqa = n_head / n_head_kv;
+  if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8) return 0;
+  const auto tel = query_hopper_telemetry(dev);
+  if (!tel.is_hopper_exact()) return 0;
+  const auto& env = cached_hopper_env_config();
+  if (env.enable_hopper_pack == HopperTriState::Off) return 0;
+  static const bool kDecodeGqaOn = hopper_env_bool_default_on("VX_HOPPER_DECODE_GQA");
+  if (!kDecodeGqaOn) return 0;
+
+  const int base_ctas = n_head_kv * n_seqs;
+  if (base_ctas >= tel.sm_count) return 1;
+
+  if (!is_batched && has_device_prefix_len) {
+    // CUDA Graph mode: default 12 splits (96 CTAs = 1 wave on H100, best C=1 decode latency; overrideable via env).
+    static const int kC1SplitsOvr = []() {
+      const char* s = std::getenv("VX_HOPPER_DECODE_GQA_C1_SPLITS");
+      return (s && *s) ? std::clamp(std::atoi(s), 1, 16) : 12;
+    }();
+    return std::clamp(kC1SplitsOvr, 1, std::max(1, tel.sm_count / std::max(1, base_ctas)));
+  }
+
+  const int eff_prefix = (is_sliding && sliding_window > 0)
+                             ? std::min(prefix_len, sliding_window)
+                             : prefix_len;
+  if (eff_prefix < 256) return 1;
+  // Bucketed prefix length matches CUDA Graph key boundaries so graph key and kernel split count always agree.
+  const int bucket_ctx = (eff_prefix < 512)  ? 256
+                       : (eff_prefix < 1024) ? 512
+                       : (eff_prefix < 2048) ? 1024
+                                             : 2048;
+  const int by_len = std::max(1, (bucket_ctx + 127) / 128);
+  const int by_sm = std::max(1, tel.sm_count / std::max(1, base_ctas));
+  const int max_cap = is_batched ? 8 : 16;
+  return std::clamp(std::min(by_len, by_sm), 1, max_cap);
+}
+
 bool hopper_launch_paged_decode_gqa_d128(
     bool kv_int8,
     const float* d_q,
@@ -3012,58 +3167,34 @@ bool hopper_launch_paged_decode_gqa_d128(
   if (kv_int8 && (!d_k_scale || !d_v_scale)) return false;
 
   const int dev = vx::gpu::current_device_ordinal();
-  const auto tel = query_hopper_telemetry(dev);
-  if (!tel.is_hopper_exact()) return false;
+  const int want_s = hopper_compute_paged_decode_gqa_splits(
+      dev, d_seqs_raw != nullptr, d_prefix_len_ptr != nullptr,
+      n_seqs, prefix_len_single, n_head, n_head_kv, is_sliding, sliding_window);
+  if (want_s <= 0) return false;
   const auto& env = cached_hopper_env_config();
-  if (env.enable_hopper_pack == HopperTriState::Off) return false;
-  static const bool kDecodeGqaOn = hopper_env_bool_default_on("VX_HOPPER_DECODE_GQA");
-  if (!kDecodeGqaOn) return false;
   const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
 
-  const int base_ctas = n_head_kv * n_seqs;
   int n_splits = 1;
   float* d_part_o = nullptr;
   float* d_part_m = nullptr;
   float* d_part_l = nullptr;
   const size_t n_rows = static_cast<size_t>(total_M) * static_cast<size_t>(n_head);
 
-  // Split-KV only when CTAs < SM count (e.g. C=1..8): for C>=16, base_ctas >= 128 -> ZERO split/combine overhead!
-  if (base_ctas < tel.sm_count) {
-    int want_s = 1;
-    if (d_seqs_raw == nullptr) {
-      if (d_prefix_len_ptr != nullptr) {
-        // CUDA Graph mode: default 12 splits (96 CTAs = 1 wave on H100, best C=1 decode latency; overrideable via env).
-        static const int kC1SplitsOvr = []() {
-          const char* s = std::getenv("VX_HOPPER_DECODE_GQA_C1_SPLITS");
-          return (s && *s) ? std::clamp(std::atoi(s), 1, 16) : 12;
-        }();
-        want_s = std::clamp(kC1SplitsOvr, 1, std::max(1, tel.sm_count / std::max(1, base_ctas)));
-      } else if (prefix_len_single >= 256) {
-        const int by_len = std::max(1, (prefix_len_single + 127) / 128);
-        const int by_sm = std::max(1, tel.sm_count / std::max(1, base_ctas));
-        want_s = std::clamp(std::min(by_len, by_sm), 1, 16);
-      }
-    } else if (prefix_len_single >= 256) {
-      const int by_len = std::max(1, (prefix_len_single + 127) / 128);
-      const int by_sm = std::max(1, tel.sm_count / std::max(1, base_ctas));
-      want_s = std::clamp(std::min(by_len, by_sm), 1, 8);
-    }
-    if (want_s > 1) {
-      const auto sp_buf = get_hopper_fa3_splitkv_scratch(dev, stream);
-      const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
-      const size_t bytes_per_sp = n_rows * (128u * sizeof(float) + 2u * sizeof(float));
-      if (sp_buf.ptr && sp_buf.bytes > 1024u && bytes_per_sp > 0u) {
-        const int max_cap = static_cast<int>(std::min<size_t>(16u, (sp_buf.bytes - 1024u) / bytes_per_sp));
-        const int cand = std::min(want_s, max_cap);
-        if (cand > 1) {
-          const size_t o_bytes = al256(n_rows * static_cast<size_t>(cand) * 128u * sizeof(float));
-          const size_t ml_bytes = al256(n_rows * static_cast<size_t>(cand) * sizeof(float));
-          if (o_bytes + 2u * ml_bytes <= sp_buf.bytes) {
-            n_splits = cand;
-            d_part_o = reinterpret_cast<float*>(sp_buf.ptr);
-            d_part_m = reinterpret_cast<float*>(sp_buf.ptr + o_bytes);
-            d_part_l = reinterpret_cast<float*>(sp_buf.ptr + o_bytes + ml_bytes);
-          }
+  if (want_s > 1) {
+    const auto sp_buf = get_hopper_fa3_splitkv_scratch(dev, stream);
+    const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+    const size_t bytes_per_sp = n_rows * (128u * sizeof(float) + 2u * sizeof(float));
+    if (sp_buf.ptr && sp_buf.bytes > 1024u && bytes_per_sp > 0u) {
+      const int max_cap = static_cast<int>(std::min<size_t>(16u, (sp_buf.bytes - 1024u) / bytes_per_sp));
+      const int cand = std::min(want_s, max_cap);
+      if (cand > 1) {
+        const size_t o_bytes = al256(n_rows * static_cast<size_t>(cand) * 128u * sizeof(float));
+        const size_t ml_bytes = al256(n_rows * static_cast<size_t>(cand) * sizeof(float));
+        if (o_bytes + 2u * ml_bytes <= sp_buf.bytes) {
+          n_splits = cand;
+          d_part_o = reinterpret_cast<float*>(sp_buf.ptr);
+          d_part_m = reinterpret_cast<float*>(sp_buf.ptr + o_bytes);
+          d_part_l = reinterpret_cast<float*>(sp_buf.ptr + o_bytes + ml_bytes);
         }
       }
     }

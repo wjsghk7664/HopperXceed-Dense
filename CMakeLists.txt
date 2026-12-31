@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.1.2 SSOT via scripts/export_fork.py (hopperxceed-dense)
+# Auto-generated from CUDAXceed v1.2.1 SSOT via scripts/export_fork.py (hopperxceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(HopperXceedDense VERSION 1.1.2 LANGUAGES CXX)
+project(HopperXceedDense VERSION 1.2.1 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -346,7 +346,7 @@ add_library(hxdhost STATIC
 )
 target_include_directories(hxdhost PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(hxdhost SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_compile_definitions(hxdhost PUBLIC CX_ARCH_PACK_NAME="hopper,ampere,portable" CX_ARCH_PACK_HOPPER=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+target_compile_definitions(hxdhost PUBLIC CX_ARCH_PACK_NAME="hopper,ampere,portable" CX_ARCH_PACK_HOPPER=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1 CX_ARCH_HAS_SM80_PLUS=1)
 if(WIN32)
   target_link_libraries(hxdhost PUBLIC synchronization ws2_32 shell32 secur32 crypt32)
 else()
@@ -375,7 +375,7 @@ if(HXD_CUDA)
     src/cli/axd_kcheck.cu
     src/arch/hopper/hopper_kernels.cu
   )
-  target_compile_definitions(hxdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="hopper,ampere,portable" CX_ARCH_PACK_HOPPER=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+  target_compile_definitions(hxdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="hopper,ampere,portable" CX_ARCH_PACK_HOPPER=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1 CX_ARCH_HAS_SM80_PLUS=1)
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
     target_compile_definitions(hxdcuda PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\"${CUDAToolkit_LIBRARY_DIR}\"")
   endif()

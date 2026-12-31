@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -26,10 +28,12 @@
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
 #include "gpu/device_ctx.cuh"
+#include "gpu/green_ctx.cuh"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
+#include "kern/gpu_persistent_decode.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "kern/gpu_xq_v22.cuh"
 #include "kern/gpu_xq_kv_v2.cuh"
@@ -710,7 +714,7 @@ struct GgufEngineImpl {
   std::vector<uint8_t> slot_mu_frozen;
   bool use_paged_kv = false;
   bool has_swa_layers = false;
-  int min_swa_win = 0;
+  int uniform_swa_win = 0;
   int bt_stride = 0;
   int paged_glob_blocks = 0;
   int paged_swa_blocks = 0;
@@ -805,9 +809,16 @@ struct GgufEngineImpl {
   bool need_xq_fp32_fallback = false;
   bool allow_adapair_mode = false;
 
-  // Streams & Events for 3-Way Hardware Overlap
+  // Streams & Events for 3-Way Hardware Overlap (optional CUDA 12.5+ Green Contexts SM partition)
+  vx::gpu::GreenCtxPartition green_ctx;
   cudaStream_t compute_stream = nullptr;
   cudaStream_t dma_stream = nullptr;
+  // Optional SM-Level Single-Launch Persistent Megakernel FFN Decode (`VX_PERSISTENT_DECODE`)
+  axd::kern::persistent::PersistentDecodeWorkspace persistent_ws;
+  axd::kern::persistent::PersistentFfnLayerDesc* d_persistent_ffn_descs = nullptr;
+  std::vector<uint8_t> layer_can_persistent_ffn;
+  int persistent_decode_mode = 2;  // 0=off, 1=force all ATXQ/VXQ tiers, 2=auto (sm_80+, <=T3.0)
+  bool persistent_decode_det = false;
   cudaEvent_t ev_x_ready = nullptr;
   cudaEvent_t ev_embd_raw_copied = nullptr;
   bool embd_raw_pending = false;
@@ -962,7 +973,16 @@ struct GgufEngineImpl {
   uint16_t* d_tap_bf16 = nullptr;
   size_t d_tap_alloc_bytes = 0;
   PrefillTapCallback on_prefill_tap_chunk;
+  SlotPrefillTapCallback on_slot_prefill_tap_chunk;
   int prefill_tap_min_pos = 0;
+  std::vector<int> prefill_tap_min_pos_per_slot;
+
+  int slot_prefill_tap_min_pos(int slot_id) const noexcept {
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < prefill_tap_min_pos_per_slot.size()) {
+      return prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)];
+    }
+    return prefill_tap_min_pos;
+  }
 
   std::unique_ptr<kern::cpu::CpuFfnPool> cpu_pool;
 
@@ -1060,6 +1080,7 @@ struct GgufEngineImpl {
     slot_seq_len.assign(static_cast<size_t>(max_slots), 0);
     slot_max_seq.assign(static_cast<size_t>(max_slots), 0);
     slot_tok_history.assign(static_cast<size_t>(max_slots), {});
+    prefill_tap_min_pos_per_slot.assign(static_cast<size_t>(max_slots), 0);
     if (cfg.engram_adapter) {
       if (cfg.engram_adapter->hidden_size != spec.n_embd) {
         vx::fail("HybridDenseEngine: Engram adapter hidden_size {} != model n_embd {}",
@@ -1072,8 +1093,13 @@ struct GgufEngineImpl {
     }
     use_paged_kv = (max_slots > 1) && (cfg.paged_kv_pool_tokens > 0 || plan.paged_kv_global_blocks > 0);
 
-    AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
-    AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
+    if (green_ctx.init(cfg.device)) {
+      compute_stream = green_ctx.compute_stream();
+      dma_stream = green_ctx.aux_stream();
+    } else {
+      AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
+      AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
+    }
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_x_ready, cudaEventDisableTiming));
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_embd_raw_copied, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
@@ -1417,11 +1443,10 @@ struct GgufEngineImpl {
     }
     decode_split_S = spec::parse_decode_split_env();
 
-    int uniform_swa_win = 0;
+    uniform_swa_win = 0;
     for (int l = stage.l_begin; l < stage.l_end; ++l) {
       if (spec.layers[l].is_sliding) {
         uniform_swa_win = std::max(uniform_swa_win, spec.layers[l].sliding_window);
-        min_swa_win = (min_swa_win == 0) ? spec.layers[l].sliding_window : std::min(min_swa_win, spec.layers[l].sliding_window);
       }
     }
     has_swa_layers = (uniform_swa_win > 0);
@@ -2401,6 +2426,9 @@ struct GgufEngineImpl {
           max_batch, std::max({spec.n_embd, max_q_dim, max_ffn_buf}), compute_stream,
           /*alloc_imma4=*/cfg.allow_imma, /*large_splitk=*/true);
     }
+#if defined(CX_ARCH_PACK_HOPPER)
+    vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
     logit_row_cap = kMaxSpecWindow;
     if (max_slots > 1) {
       size_t free_b = 0, total_b = 0;
@@ -2707,6 +2735,96 @@ struct GgufEngineImpl {
     if (const char* dg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); dg && dg[0] == '1') {
       cuda_graph_disabled = true;
     }
+
+    // Configure optional SM-Level Single-Launch Persistent Megakernel FFN Decode (`VX_PERSISTENT_DECODE`)
+    persistent_decode_mode = 2;
+    persistent_decode_det = cfg.deterministic || cfg.exact_fp32_fitq;
+    if (const char* vm = std::getenv("VX_MODE"); vm && *vm) {
+      std::string ms;
+      for (const char* p = vm; *p; ++p) {
+        if (!std::isspace(static_cast<unsigned char>(*p))) {
+          ms.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+      }
+      if (ms == "reproducible" || ms == "exact") persistent_decode_det = true;
+    }
+    if (const char* pd = std::getenv("VX_PERSISTENT_DECODE"); pd && *pd) {
+      std::string ps;
+      for (const char* p = pd; *p; ++p) {
+        if (!std::isspace(static_cast<unsigned char>(*p))) {
+          ps.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+      }
+      if (ps == "0" || ps == "off" || ps == "false" || ps == "no") {
+        persistent_decode_mode = 0;
+      } else if (ps == "det" || ps == "deterministic") {
+        persistent_decode_mode = 1;
+        persistent_decode_det = true;
+      } else if (ps == "1" || ps == "on" || ps == "true" || ps == "force") {
+        persistent_decode_mode = 1;
+      } else if (ps == "auto") {
+        persistent_decode_mode = 2;
+      }
+    }
+    layer_can_persistent_ffn.assign(static_cast<size_t>(spec.n_layer), 0u);
+    if (persistent_decode_mode != 0 && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
+        spec.norm_kind == model::NormKind::RMSNorm &&
+        (spec.act == model::ActKind::SwiGLU || spec.act == model::ActKind::GeGLU) &&
+        ((spec.n_embd & 127) == 0) && max_n_ff > 0 && ((max_n_ff & 127) == 0)) {
+      const int cur_cc = kern::gpu::current_device_cc();
+      std::vector<axd::kern::persistent::PersistentFfnLayerDesc> h_pdescs(static_cast<size_t>(spec.n_layer));
+      bool any_persist = false;
+      for (int l = stage.l_begin; l < stage.l_end; ++l) {
+        const auto& ls = spec.layers[static_cast<size_t>(l)];
+        const auto& rt = layers[static_cast<size_t>(l)];
+        const bool is_atxq = vx::ggml_is_atxq(rt.ffn_type);
+        const bool is_vxq = vx::ggml_is_vxq2(rt.ffn_type);
+        if (!is_atxq && !is_vxq) continue;
+        const int tier_idx = is_atxq ? ::xq::atxq::tier_index(static_cast<int>(rt.ffn_type))
+                                     : ::xq::vxq::tier_index(static_cast<int>(rt.ffn_type));
+        const bool tier_ok = (persistent_decode_mode == 1) ||
+                             (persistent_decode_mode == 2 && cur_cc >= 80 && tier_idx >= 0 && tier_idx <= 5);
+        if (!tier_ok) continue;
+        if (!ls.has_post_ffn_norm && rt.d_layer_scalar == nullptr && rt.d_ffn_norm_bias == nullptr &&
+            rt.ffn_homog_gated && (rt.ffn_type == rt.ffn_down_type) &&
+            rt.n_vram == ls.n_ff && rt.n_vram > 0 && rt.n_dma == 0 && rt.n_cpu == 0 &&
+            ((rt.n_vram & 127) == 0) &&
+            rt.d_b_ffn_gate == nullptr && rt.d_b_ffn_up == nullptr && rt.d_b_ffn_down == nullptr &&
+            rt.gu_vram_is_sp && rt.down_vram_is_sp &&
+            rt.d_gu_vram_row_scales == nullptr && rt.d_down_vram_row_scales == nullptr &&
+            rt.d_gate_up_vram != nullptr && rt.d_down_vram != nullptr) {
+          axd::kern::persistent::PersistentFfnLayerDesc d{};
+          d.norm_w = rt.d_ffn_norm;
+          d.w_gate_up = rt.d_gate_up_vram;
+          d.w_down = rt.d_down_vram;
+          d.gate_scale2 = rt.gate_scale2;
+          d.up_scale2 = rt.up_scale2;
+          d.down_scale2 = rt.down_scale2;
+          d.rms_eps = spec.rms_eps;
+          h_pdescs[static_cast<size_t>(l)] = d;
+          layer_can_persistent_ffn[static_cast<size_t>(l)] = 1u;
+          any_persist = true;
+        }
+      }
+      if (any_persist) {
+        if (persistent_ws.allocate(spec.n_embd, max_n_ff, compute_stream, /*min_layer_slots=*/1) == cudaSuccess &&
+            cudaMalloc(&d_persistent_ffn_descs,
+                       h_pdescs.size() * sizeof(axd::kern::persistent::PersistentFfnLayerDesc)) == cudaSuccess) {
+          AXD_CU_CK(cudaMemcpyAsync(
+              d_persistent_ffn_descs, h_pdescs.data(),
+              h_pdescs.size() * sizeof(axd::kern::persistent::PersistentFfnLayerDesc),
+              cudaMemcpyHostToDevice, compute_stream));
+        } else {
+          (void)cudaGetLastError();
+          persistent_ws.release();
+          if (d_persistent_ffn_descs) {
+            (void)cudaFree(d_persistent_ffn_descs);
+            d_persistent_ffn_descs = nullptr;
+          }
+          std::fill(layer_can_persistent_ffn.begin(), layer_can_persistent_ffn.end(), 0u);
+        }
+      }
+    }
   }
 
   void clear_decode_graphs() {
@@ -2858,9 +2976,21 @@ struct GgufEngineImpl {
     if (compute_stream) {
       kern::gpu::release_volta_splitk_scratch(cfg.device, compute_stream);
       kern::gpu::release_fitq_sp_scratch(compute_stream);
+#if defined(CX_ARCH_PACK_HOPPER)
+      vx::arch::hopper::release_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
     }
-    cst(compute_stream);
-    cst(dma_stream);
+    persistent_ws.release();
+    cf(d_persistent_ffn_descs);
+    layer_can_persistent_ffn.clear();
+    if (green_ctx.initialized()) {
+      green_ctx.destroy();
+      compute_stream = nullptr;
+      dma_stream = nullptr;
+    } else {
+      cst(compute_stream);
+      cst(dma_stream);
+    }
   }
 
   ~GgufEngineImpl() {
@@ -3729,6 +3859,87 @@ struct GgufEngineImpl {
     }
   }
 
+  void exec_paged_cow_copies(const std::vector<std::pair<int32_t, int32_t>>& swa_copies,
+                             const std::vector<std::pair<int32_t, int32_t>>& glob_copies) {
+    if (swa_copies.empty() && glob_copies.empty()) return;
+    AXD_CU_CK(cudaSetDevice(cfg.device));
+    std::vector<int32_t> src_swa, dst_swa, src_glob, dst_glob;
+    src_swa.reserve(swa_copies.size() * kKvBlockSize);
+    dst_swa.reserve(swa_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : swa_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_swa.push_back(src_bid * kKvBlockSize + j);
+        dst_swa.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    src_glob.reserve(glob_copies.size() * kKvBlockSize);
+    dst_glob.reserve(glob_copies.size() * kKvBlockSize);
+    for (const auto& [dst_bid, src_bid] : glob_copies) {
+      for (int j = 0; j < kKvBlockSize; ++j) {
+        src_glob.push_back(src_bid * kKvBlockSize + j);
+        dst_glob.push_back(dst_bid * kKvBlockSize + j);
+      }
+    }
+    const size_t max_rows = std::max(src_swa.size(), src_glob.size());
+    const int max_kv_blocks = (max_kv_dim + 255) / 256;
+    const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
+                    static_cast<unsigned>(stage.l_end - stage.l_begin));
+    for (size_t off = 0; off < max_rows; off += static_cast<size_t>(kMaxBatchTokens)) {
+      const int n_swa = (off < src_swa.size())
+                            ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_swa.size() - off))
+                            : 0;
+      const int n_glob = (off < src_glob.size())
+                             ? static_cast<int>(std::min<size_t>(kMaxBatchTokens, src_glob.size() - off))
+                             : 0;
+      if (n_swa == 0 && n_glob == 0) break;
+      if (embd_raw_pending && ev_embd_raw_copied) {
+        host_spin_wait_event(ev_embd_raw_copied);
+        embd_raw_pending = false;
+      }
+      if (n_swa > 0) {
+        std::memcpy(h_batch_commit_src_swa_pin, src_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_swa_pin, dst_swa.data() + off, static_cast<size_t>(n_swa) * sizeof(int32_t));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_src_swa, h_batch_commit_src_swa_pin,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_dst_swa, h_batch_commit_dst_swa_pin,
+                                  static_cast<size_t>(n_swa) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      if (n_glob > 0) {
+        std::memcpy(h_batch_commit_src_glob_pin, src_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_glob_pin, dst_glob.data() + off, static_cast<size_t>(n_glob) * sizeof(int32_t));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_src_glob, h_batch_commit_src_glob_pin,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        AXD_CU_CK(cudaMemcpyAsync(d_batch_commit_dst_glob, h_batch_commit_dst_glob_pin,
+                                  static_cast<size_t>(n_glob) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      if (ev_embd_raw_copied) {
+        AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+        embd_raw_pending = true;
+      }
+      if (kv_xq_bits > 0) {
+        k_commit_kv_batch_all_layers<3><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else if (kv_fp4) {
+        k_commit_kv_batch_all_layers<2><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else if (kv_int8) {
+        k_commit_kv_batch_all_layers<1><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      } else {
+        k_commit_kv_batch_all_layers<0><<<grid, 256, 0, compute_stream>>>(
+            d_kv_commit_descs, d_batch_commit_src_swa, d_batch_commit_dst_swa, n_swa,
+            d_batch_commit_src_glob, d_batch_commit_dst_glob, n_glob);
+      }
+    }
+  }
+
   bool can_use_fused_fitq_lm_argmax(int logit_rows, bool need_host_logits, bool want_top20,
                                     bool keep_device_logits) const {
     return (!keep_device_logits) && (!need_host_logits) && (!want_top20) &&
@@ -4401,15 +4612,13 @@ struct GgufEngineImpl {
             layer_v_unit += row_off * static_cast<size_t>(xq_n_sub);
           }
           if (init_mu_this_step) {
-            kern::gpu::k_xq_kv2_compute_head_means<<<static_cast<unsigned>(xq_n_sub), 128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
+            kern::gpu::launch_xq_kv2_compute_head_means(
+                compute_stream, d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
           } else if (init_mu_batch) {
             const kern::gpu::BatchSeqDesc* d_mu_seqs = ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob;
             const int mu_slot_stride = ls.is_sliding ? uniform_swa_slot_stride : uniform_glob_slot_stride;
-            kern::gpu::k_xq_kv2_compute_head_means_batch<<<
-                dim3(static_cast<unsigned>(xq_n_sub), static_cast<unsigned>(batch_args->n_seqs)),
-                128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, xq_n_sub,
+            kern::gpu::launch_xq_kv2_compute_head_means_batch(
+                compute_stream, d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, xq_n_sub,
                 mu_slot_stride, use_paged_kv, rt.d_xq_kv_mu_k, rt.d_xq_kv_mu_v);
           }
           const kern::gpu::BatchSeqDesc* d_xq_seqs =
@@ -4432,7 +4641,7 @@ struct GgufEngineImpl {
           pt0();
           void* xq_scratch = nullptr;
           size_t xq_scratch_bytes = 0;
-          if (batch_args == nullptr && d_gate_buf != nullptr && gate_up_slab_bytes > 0) {
+          if (d_gate_buf != nullptr && gate_up_slab_bytes > 0) {
             const size_t gate_used_b =
                 (packed_qkvg && ls.has_attn_gate)
                     ? (((static_cast<size_t>(M) * static_cast<size_t>(rt.qkvg_rows) * sizeof(float)) + 255ull) & ~size_t(255))
@@ -4454,7 +4663,10 @@ struct GgufEngineImpl {
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_layer_slots, eff_d_tree_mask, d_attn_out,
                 d_layer_bt_batch, bt_stride_batch, nullptr, nullptr, xq_slot_stride,
-                /*force_scalar=*/false, ls.head_dim);
+                /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes,
+                /*d_batch_slot_ids=*/nullptr, /*single_slot_id=*/0,
+                ls.is_sliding ? batch_args->h_seqs_swa : batch_args->h_seqs_glob,
+                batch_args->n_seqs, batch_args->max_seq_toks);
           } else if (can_xq_m1_32w) {
             const bool need_xq = can_fuse_xq_fa_rot_m1 && !skip_int8_xq_for_sp();
             kern::gpu::launch_flash_attention_xq_kv2_rot128_m1(
@@ -4767,6 +4979,40 @@ struct GgufEngineImpl {
         bool ffn_pre_ada_fp8 = false;
         uint32_t expected_ready_tag = 0;
 
+        const bool layer_has_ple = has_ple && (rt.d_ple_gate != nullptr) && (rt.d_ple_proj != nullptr);
+        bool gpu_accum_initialized = false;
+        const bool fuse_down_res = !layer_has_ple && (rt.n_vram > 0) && (rt.n_dma == 0) && (!run_cpu_avx2) &&
+                                   (!(is_prefill_chunk && rt.n_cpu > 0)) &&
+                                   (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
+        const bool use_persistent_ffn =
+            (M == 1) && (!is_prefill_chunk) && (!prof_now) && is_rmsnorm && fuse_down_res &&
+            !rt.has_ffn_in_lora && !rt.has_ffn_dn_lora &&
+            (l >= 0 && l < static_cast<int>(layer_can_persistent_ffn.size()) &&
+             layer_can_persistent_ffn[static_cast<size_t>(l)] != 0u) &&
+            (d_persistent_ffn_descs != nullptr) && (persistent_ws.d_bar != nullptr);
+
+        if (use_persistent_ffn) {
+          if (!fuse_wo_res) {
+            pt0();
+            kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream>>>(
+                d_x, spec.n_embd, d_proj_tmp, spec.n_embd, nullptr, 0,
+                rt.d_post_attn_norm,
+                /*block_exit_scalar_ptr=*/nullptr,
+                spec.n_embd, post_eps, spec.norm_add_unit_offset);
+            pt1(8);  // PostNorm+Res
+          }
+          pt0();
+          axd::kern::persistent::PersistentDecodeConfig pcfg{};
+          pcfg.is_geglu = (spec.act == model::ActKind::GeGLU);
+          pcfg.add_unit_offset = spec.norm_add_unit_offset;
+          pcfg.deterministic_down = persistent_decode_det;
+          pcfg.sm_count_override = green_ctx.active() ? green_ctx.compute_sm_count() : 0;
+          AXD_CU_CK(axd::kern::persistent::launch_persistent_decode_ffn(
+              compute_stream, rt.ffn_type, d_persistent_ffn_descs + l, 1,
+              spec.n_embd, rt.n_vram, d_x, persistent_ws, pcfg));
+          pt1(12);  // Persistent FFN Megakernel
+          gpu_accum_initialized = true;
+        } else {
         // Fuse PostAttnNorm+Res + FFNNorm+Rot128 (or FFNNorm+FP16 cast for NVFP4!) into 1 L1-hot kernel launch.
         if (is_rmsnorm && !fuse_wo_res && ffn_fq && (spec.n_embd % 128 == 0) && !run_cpu_avx2) {
           pt0();
@@ -4889,11 +5135,6 @@ struct GgufEngineImpl {
           AXD_CU_CK(cudaEventRecord(ev_x_ready, compute_stream));
         }
 
-        const bool layer_has_ple = has_ple && (rt.d_ple_gate != nullptr) && (rt.d_ple_proj != nullptr);
-        bool gpu_accum_initialized = false;
-        const bool fuse_down_res = !layer_has_ple && (rt.n_vram > 0) && (rt.n_dma == 0) && (!run_cpu_avx2) &&
-                                   (!(is_prefill_chunk && rt.n_cpu > 0)) &&
-                                   (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
         if (rt.n_vram > 0) {
           if (prof_now && rt.ffn_homog_gated && !rt.has_ffn_in_lora && !rt.has_ffn_dn_lora) {
             const bool is_fq = is_trellis128_type(rt.ffn_type);
@@ -4986,6 +5227,7 @@ struct GgufEngineImpl {
           }
           gpu_accum_initialized = true;
         }
+        }  // !use_persistent_ffn
 
         if (rt.n_dma > 0) {
           AXD_CU_CK(cudaStreamWaitEvent(compute_stream, ev_dma_ready[pp], 0));
@@ -5248,8 +5490,10 @@ struct GgufEngineImpl {
               rt.d_ple_post_norm, rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
         }
 
+        const int cur_min_tap_pos =
+            (batch_args != nullptr) ? 0 : slot_prefill_tap_min_pos(active_prefill_slot);
         if (d_tap_bf16 != nullptr && !tap_layer_ids.empty() &&
-            (!is_prefill_chunk || prefill_tap_min_pos <= 0 || (prefix_before + M > prefill_tap_min_pos))) {
+            (!is_prefill_chunk || cur_min_tap_pos <= 0 || (prefix_before + M > cur_min_tap_pos))) {
           const int num_taps = static_cast<int>(tap_layer_ids.size());
           const int tap_tot = M * spec.n_embd;
           for (int ts = 0; ts < num_taps; ++ts) {
@@ -5308,8 +5552,17 @@ struct GgufEngineImpl {
         if (batch_args != nullptr && !kv_fp4 && kv_xq_bits == 0) {
           const int ns = kern::gpu::compute_flash_batch_splits(
               M, batch_args->n_seqs, batch_args->max_seq_toks, batch_args->max_prefix_len,
-              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window);
+              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window,
+              h_tree_mask != nullptr);
           split_sig ^= (static_cast<uint64_t>(ns) + 1ULL) *
+                       (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
+        } else if (batch_args != nullptr && kv_xq_bits > 0) {
+          const int eff_h =
+              (ls.is_sliding && ls.sliding_window > 0 && batch_args->max_prefix_len > ls.sliding_window)
+                  ? ls.sliding_window
+                  : batch_args->max_prefix_len;
+          const int xq_bkt = (eff_h < 256) ? 0 : ((eff_h < 512) ? 1 : ((eff_h < 1024) ? 2 : 3));
+          split_sig ^= (static_cast<uint64_t>(xq_bkt) + 1ULL) *
                        (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
         }
       }
@@ -5353,6 +5606,9 @@ struct GgufEngineImpl {
           return;
         } else {
           // Capture on 2nd call for this shape (RAII guard guarantees end-capture on exception unwind):
+#if defined(CX_ARCH_PACK_HOPPER)
+          vx::arch::hopper::prealloc_hopper_fa3_splitkv_scratch(cfg.device, compute_stream);
+#endif
           cudaError_t launch_err = cudaSuccess;
           cudaGraph_t graph = nullptr;
           {
@@ -5542,7 +5798,8 @@ struct GgufEngineImpl {
       return false;
     }
 
-    const bool want_taps = (on_prefill_tap_chunk && d_tap_bf16 != nullptr && !tap_layer_ids.empty());
+    const bool want_taps = ((on_slot_prefill_tap_chunk || on_prefill_tap_chunk) &&
+                            d_tap_bf16 != nullptr && !tap_layer_ids.empty());
     struct ScopedFlag {
       bool& ref;
       bool prev;
@@ -6146,7 +6403,11 @@ struct GgufEngineImpl {
           AXD_CU_CK(cudaMemcpy(d_tap_bf16, h_tap_interleave.data(),
                                static_cast<size_t>(n_sub) * tap_row_elems * sizeof(uint16_t),
                                cudaMemcpyHostToDevice));
-          on_prefill_tap_chunk(d_tap_bf16, sc_base_pos + sub, n_sub);
+          if (on_slot_prefill_tap_chunk) {
+            on_slot_prefill_tap_chunk(active_prefill_slot, d_tap_bf16, sc_base_pos + sub, n_sub);
+          } else if (on_prefill_tap_chunk) {
+            on_prefill_tap_chunk(d_tap_bf16, sc_base_pos + sub, n_sub);
+          }
         }
       }
 
@@ -6232,6 +6493,9 @@ class GgufEngineBackend final : public EngineBackend {
     }
     impl_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = 0;
+    if (static_cast<size_t>(slot_id) < impl_->prefill_tap_min_pos_per_slot.size()) {
+      impl_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = impl_->prefill_tap_min_pos;
+    }
     reset_slot_mu(slot_id);
     if (impl_->has_engram_adapter) {
       impl_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
@@ -6252,6 +6516,11 @@ class GgufEngineBackend final : public EngineBackend {
       auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
       if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
     }
+    if (impl_->use_paged_kv) {
+      impl_->paged_glob.truncate_slot(slot_id, sl);
+      if (impl_->has_swa_layers) impl_->paged_swa.truncate_slot(slot_id, sl);
+      impl_->upload_slot_block_table(slot_id);
+    }
     if (slot_id == 0) {
       impl_->seq_len = sl;
       impl_->last_tree_m = 0;
@@ -6270,7 +6539,9 @@ class GgufEngineBackend final : public EngineBackend {
       const auto& ls = impl_->spec.layers[l];
       if (!ls.is_sliding) continue;
       const auto& rt = impl_->layers[l];
-      const int overwritten_end = std::max(0, msl - rt.swa_ring_cap);
+      const int overwritten_end = impl_->use_paged_kv
+                                      ? impl_->paged_swa.swa_active_start_pos(slot_id)
+                                      : std::max(0, msl - rt.swa_ring_cap);
       const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
       if (overwritten_end > oldest_needed) return false;
     }
@@ -6288,7 +6559,11 @@ class GgufEngineBackend final : public EngineBackend {
   int kv_xq_bits() const override { return impl_->kv_xq_bits; }
   bool uses_paged_kv() const override { return impl_->use_paged_kv; }
   PagedKvStats paged_kv_stats() const override {
-    return impl_->use_paged_kv ? impl_->paged_glob.stats() : PagedKvStats{};
+    if (!impl_->use_paged_kv) return PagedKvStats{};
+    const PagedKvStats g = impl_->paged_glob.stats();
+    return impl_->has_swa_layers
+               ? combine_conservative_paged_kv_stats(g, impl_->paged_swa.stats())
+               : g;
   }
   int slot_allocated_kv_blocks(int slot_id) const override {
     validate_slot(slot_id);
@@ -6312,14 +6587,29 @@ class GgufEngineBackend final : public EngineBackend {
     int shared = shared_g;
     if (impl_->has_swa_layers) {
       int shared_s = 0;
-      if (!impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, allow_prefix_share)) {
+      if (!impl_->paged_swa.prepare_slot_for_prompt(
+              slot_id, prompt_tokens, shared_s, allow_prefix_share && (shared_g > 0),
+              shared_g, impl_->uniform_swa_win)) {
         impl_->paged_glob.release_slot(slot_id);
         vx::fail("GgufEngineBackend::prepare_slot_prefix: paged SWA KV pool exhausted for slot {}", slot_id);
       }
-      if (shared_g != shared_s) {
-        impl_->paged_glob.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false);
-        impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false);
-        shared = 0;
+      if (shared_s < shared_g) {
+        if (!impl_->paged_glob.prepare_slot_for_prompt(
+                slot_id, prompt_tokens, shared_g, shared_s > 0, shared_s)) {
+          impl_->paged_swa.release_slot(slot_id);
+          vx::fail("GgufEngineBackend::prepare_slot_prefix: paged global KV pool exhausted for slot {}", slot_id);
+        }
+        if (shared_g != shared_s) {
+          if (!impl_->paged_glob.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_g, false) ||
+              !impl_->paged_swa.prepare_slot_for_prompt(slot_id, prompt_tokens, shared_s, false)) {
+            impl_->paged_glob.release_slot(slot_id);
+            impl_->paged_swa.release_slot(slot_id);
+            vx::fail("GgufEngineBackend::prepare_slot_prefix: paged KV pool exhausted on fallback for slot {}", slot_id);
+          }
+          shared = 0;
+        } else {
+          shared = shared_s;
+        }
       } else {
         shared = shared_g;
       }
@@ -6487,12 +6777,14 @@ class GgufEngineBackend final : public EngineBackend {
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       std::vector<int32_t> sl_swa, sl_glob;
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(slot_id, sl + chunk)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(slot_id, sl, chunk, cow_glob)) {
           vx::fail("GgufEngineBackend::prefill_slot: paged global KV pool exhausted");
         }
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(slot_id, sl + chunk)) {
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(slot_id, sl, chunk, cow_swa)) {
           vx::fail("GgufEngineBackend::prefill_slot: paged SWA KV pool exhausted");
         }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         impl_->upload_slot_block_table(slot_id);
         sl_glob.resize(static_cast<size_t>(chunk));
         if (impl_->has_swa_layers) sl_swa.resize(static_cast<size_t>(chunk));
@@ -6551,25 +6843,28 @@ class GgufEngineBackend final : public EngineBackend {
         auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
         hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
       }
-      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(slot_id, sl - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(slot_id, sl - impl_->uniform_swa_win);
       }
       if (slot_id == 0) {
         impl_->seq_len = sl;
         impl_->max_seq_since_reset = impl_->slot_max_seq[0];
       }
-      if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr &&
-          (impl_->prefill_tap_min_pos <= 0 || (chunk_start_pos + chunk > impl_->prefill_tap_min_pos))) {
+      const int min_tap_pos = impl_->slot_prefill_tap_min_pos(slot_id);
+      if ((impl_->on_slot_prefill_tap_chunk || impl_->on_prefill_tap_chunk) && impl_->d_tap_bf16 != nullptr &&
+          (min_tap_pos <= 0 || (chunk_start_pos + chunk > min_tap_pos))) {
         AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
         const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-        const int start_sub = (impl_->prefill_tap_min_pos > chunk_start_pos)
-                                  ? (impl_->prefill_tap_min_pos - chunk_start_pos)
-                                  : 0;
+        const int start_sub = (min_tap_pos > chunk_start_pos) ? (min_tap_pos - chunk_start_pos) : 0;
         const int tap_chunk_cap = std::max(1, std::min(impl_->max_batch, kPrefillChunkSize));
         for (int sub = start_sub; sub < chunk; sub += tap_chunk_cap) {
           const int n_sub = std::min(tap_chunk_cap, chunk - sub);
-          impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                      chunk_start_pos + sub, n_sub);
+          const uint16_t* tap_ptr = impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems;
+          if (impl_->on_slot_prefill_tap_chunk) {
+            impl_->on_slot_prefill_tap_chunk(slot_id, tap_ptr, chunk_start_pos + sub, n_sub);
+          } else {
+            impl_->on_prefill_tap_chunk(tap_ptr, chunk_start_pos + sub, n_sub);
+          }
         }
       }
       if (is_last && impl_->stage.is_last) {
@@ -6714,14 +7009,16 @@ class GgufEngineBackend final : public EngineBackend {
       const int mc = static_cast<int>(sl.tokens.size());
       const int cur_seq = impl_->slot_seq_len[static_cast<size_t>(sid)];
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(sid, cur_seq + mc)) {
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(sid, cur_seq, mc, cow_glob)) {
           vx::fail("GgufEngineBackend::prefill_batch: paged global KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(sid, cur_seq + mc)) {
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(sid, cur_seq, mc, cow_swa)) {
           vx::fail("GgufEngineBackend::prefill_batch: paged SWA KV pool exhausted (slot={}, len={})",
                    sid, cur_seq + mc);
         }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         impl_->upload_slot_block_table(sid);
       }
       const int base_swa = impl_->use_paged_kv ? sid : (sid * swa_stride);
@@ -6851,8 +7148,8 @@ class GgufEngineBackend final : public EngineBackend {
         auto& hist = impl_->slot_tok_history[static_cast<size_t>(sid)];
         hist.insert(hist.end(), sl.tokens.begin(), sl.tokens.end());
       }
-      if (impl_->use_paged_kv && impl_->has_swa_layers && cur_seq > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(sid, cur_seq - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && cur_seq > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(sid, cur_seq - impl_->uniform_swa_win);
       }
       if (sid == 0) {
         impl_->seq_len = cur_seq;
@@ -7084,8 +7381,14 @@ class GgufEngineBackend final : public EngineBackend {
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     std::vector<int32_t> sl_swa, sl_glob;
     if (impl_->use_paged_kv) {
-      if (!impl_->paged_glob.ensure_capacity(slot_id, sl + chunk)) vx::fail("pipeline_prefill_chunk: paged global pool exhausted");
-      if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(slot_id, sl + chunk)) vx::fail("pipeline_prefill_chunk: paged SWA pool exhausted");
+      std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+      if (!impl_->paged_glob.prepare_write_range(slot_id, sl, chunk, cow_glob)) {
+        vx::fail("pipeline_prefill_chunk: paged global pool exhausted");
+      }
+      if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(slot_id, sl, chunk, cow_swa)) {
+        vx::fail("pipeline_prefill_chunk: paged SWA pool exhausted");
+      }
+      impl_->exec_paged_cow_copies(cow_swa, cow_glob);
       impl_->upload_slot_block_table(slot_id);
       sl_glob.resize(static_cast<size_t>(chunk));
       if (impl_->has_swa_layers) sl_swa.resize(static_cast<size_t>(chunk));
@@ -7452,8 +7755,14 @@ class GgufEngineBackend final : public EngineBackend {
       const bool direct_ar = (mc == 1 && w.parent.empty());
       if (impl_->use_paged_kv) {
         if (direct_ar) {
-          if (!impl_->paged_glob.ensure_capacity(sid, sl + 1)) vx::fail("evaluate_batch: paged global pool exhausted");
-          if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(sid, sl + 1)) vx::fail("evaluate_batch: paged SWA pool exhausted");
+          std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+          if (!impl_->paged_glob.prepare_write_range(sid, sl, 1, cow_glob)) {
+            vx::fail("evaluate_batch: paged global pool exhausted");
+          }
+          if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(sid, sl, 1, cow_swa)) {
+            vx::fail("evaluate_batch: paged SWA pool exhausted");
+          }
+          impl_->exec_paged_cow_copies(cow_swa, cow_glob);
         }
         impl_->upload_slot_block_table(sid);
       }
@@ -7529,6 +7838,8 @@ class GgufEngineBackend final : public EngineBackend {
     bargs.max_prefix_len = max_prefix_len;
     bargs.d_seqs_swa = impl_->d_batch_seqs_swa;
     bargs.d_seqs_glob = impl_->d_batch_seqs_glob;
+    bargs.h_seqs_swa = impl_->h_batch_seqs_swa_pin;
+    bargs.h_seqs_glob = impl_->h_batch_seqs_glob_pin;
     bargs.d_tok_seq_id = impl_->d_tok_seq_id;
     bargs.d_bt_swa = impl_->use_paged_kv ? impl_->d_block_tables_swa : nullptr;
     bargs.d_bt_glob = impl_->use_paged_kv ? impl_->d_block_tables_glob : nullptr;
@@ -7625,8 +7936,14 @@ class GgufEngineBackend final : public EngineBackend {
       const int base_swa = c.slot_id * swa_stride;
       const int base_glob = c.slot_id * glob_stride;
       if (impl_->use_paged_kv) {
-        if (!impl_->paged_glob.ensure_capacity(c.slot_id, sl + K)) vx::fail("commit_batch_paths: paged global pool exhausted");
-        if (impl_->has_swa_layers && !impl_->paged_swa.ensure_capacity(c.slot_id, sl + K)) vx::fail("commit_batch_paths: paged SWA pool exhausted");
+        std::vector<std::pair<int32_t, int32_t>> cow_glob, cow_swa;
+        if (!impl_->paged_glob.prepare_write_range(c.slot_id, sl, K, cow_glob)) {
+          vx::fail("commit_batch_paths: paged global pool exhausted");
+        }
+        if (impl_->has_swa_layers && !impl_->paged_swa.prepare_write_range(c.slot_id, sl, K, cow_swa)) {
+          vx::fail("commit_batch_paths: paged SWA pool exhausted");
+        }
+        impl_->exec_paged_cow_copies(cow_swa, cow_glob);
       }
       for (int step = 0; step < K; ++step) {
         const int node = c.accepted_nodes[static_cast<size_t>(step)];
@@ -7662,8 +7979,11 @@ class GgufEngineBackend final : public EngineBackend {
       sl += K;
       impl_->slot_max_seq[static_cast<size_t>(c.slot_id)] =
           std::max(impl_->slot_max_seq[static_cast<size_t>(c.slot_id)], sl);
-      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->min_swa_win + impl_->max_batch) {
-        impl_->paged_swa.trim_swa_prefix(c.slot_id, sl - impl_->min_swa_win);
+      if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->uniform_swa_win + impl_->max_batch) {
+        impl_->paged_swa.trim_swa_prefix(c.slot_id, sl - impl_->uniform_swa_win);
+      }
+      if (impl_->use_paged_kv) {
+        impl_->upload_slot_block_table(c.slot_id);
       }
       if (c.slot_id == 0) {
         impl_->seq_len = sl;
@@ -7752,7 +8072,10 @@ class GgufEngineBackend final : public EngineBackend {
         (layer_ids.size() == impl_->tap_layer_ids.size()) &&
         std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
     impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+    impl_->on_slot_prefill_tap_chunk = nullptr;
     impl_->prefill_tap_min_pos = std::max(0, min_prefill_tap_pos);
+    impl_->prefill_tap_min_pos_per_slot.assign(
+        static_cast<size_t>(impl_->max_slots), impl_->prefill_tap_min_pos);
     if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
       return;
     }
@@ -7775,6 +8098,19 @@ class GgufEngineBackend final : public EngineBackend {
       AXD_CU_CK(cudaMalloc(&impl_->d_tap_bf16, need_bytes));
       impl_->d_tap_alloc_bytes = need_bytes;
     }
+  }
+
+  void set_slot_prefill_tap_callback(SlotPrefillTapCallback on_slot_prefill_chunk) override {
+    impl_->on_slot_prefill_tap_chunk = std::move(on_slot_prefill_chunk);
+    if (impl_->on_slot_prefill_tap_chunk) impl_->on_prefill_tap_chunk = nullptr;
+  }
+
+  void set_slot_prefill_tap_min_pos(int slot_id, int min_prefill_tap_pos) override {
+    validate_slot(slot_id);
+    if (static_cast<size_t>(slot_id) >= impl_->prefill_tap_min_pos_per_slot.size()) {
+      impl_->prefill_tap_min_pos_per_slot.resize(static_cast<size_t>(impl_->max_slots), impl_->prefill_tap_min_pos);
+    }
+    impl_->prefill_tap_min_pos_per_slot[static_cast<size_t>(slot_id)] = std::max(0, min_prefill_tap_pos);
   }
 
   const uint16_t* tap_buffer_bf16() const override { return impl_->d_tap_bf16; }
@@ -7813,6 +8149,38 @@ class GgufEngineBackend final : public EngineBackend {
  private:
   std::unique_ptr<GgufEngineImpl> impl_;
 };
+
+void configure_engine_slot_target_taps(HybridDenseEngine& engine,
+                                       std::span<const int32_t> layer_ids,
+                                       SlotPrefillTapCallback on_slot_prefill_chunk,
+                                       int default_min_prefill_tap_pos) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->configure_slot_target_taps(layer_ids, std::move(on_slot_prefill_chunk), default_min_prefill_tap_pos);
+    return;
+  }
+  PrefillTapCallback fallback;
+  if (on_slot_prefill_chunk) {
+    fallback = [cb = std::move(on_slot_prefill_chunk)](const uint16_t* d_taps, int start_pos, int n_tok) {
+      cb(0, d_taps, start_pos, n_tok);
+    };
+  }
+  engine.configure_target_taps(layer_ids, std::move(fallback), default_min_prefill_tap_pos);
+}
+
+void set_engine_slot_prefill_tap_callback(HybridDenseEngine& engine,
+                                          SlotPrefillTapCallback on_slot_prefill_chunk) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->set_slot_prefill_tap_callback(std::move(on_slot_prefill_chunk));
+  }
+}
+
+void set_engine_slot_prefill_tap_min_pos(HybridDenseEngine& engine,
+                                         int slot_id,
+                                         int min_prefill_tap_pos) {
+  if (EngineBackend* be = engine.raw_backend()) {
+    be->set_slot_prefill_tap_min_pos(slot_id, min_prefill_tap_pos);
+  }
+}
 
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,

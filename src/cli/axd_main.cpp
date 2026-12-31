@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -824,7 +825,8 @@ void normalize_dense_argv(int argc, char** argv, std::vector<std::string>& stora
   const std::string_view cmd = (argc >= 2 && argv[1]) ? std::string_view(argv[1]) : std::string_view();
   const bool preserve_false_bool =
       (cmd == "serve" || cmd == "server" || cmd == "chat" || cmd == "repl" ||
-       cmd == "run" || cmd == "bench" || cmd == "vx-prefill" || cmd == "prefill");
+       cmd == "run" || cmd == "bench" || cmd == "vx-prefill" || cmd == "prefill" ||
+       cmd == "bench-serve" || cmd == "serve-bench");
   storage.clear();
   storage.reserve(static_cast<size_t>(argc) * 2);
   for (int i = 0; i < argc; ++i) {
@@ -926,6 +928,9 @@ struct DenseServeParsedArgs {
   bool auto_ctx = true;
   int max_slots = 1;
   bool exact_fp32 = false;
+  std::optional<bool> explicit_exact_fp32;
+  std::optional<bool> explicit_no_relax;
+  bool explicit_kv_cli = false;
   int paged_kv_tokens = 0;
   std::optional<bool> paged_kv_override;
   int dflash_slots = 0;
@@ -1298,17 +1303,25 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
     else if (a == "--spec-m") out.spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
     else if (a == "--relax") {
       out.default_relax_r = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax"));
+      out.explicit_no_relax = (out.default_relax_r <= 0.0f);
       if (!explicit_relax_prose && out.default_relax_r <= 0.0f) out.default_relax_r_prose = 0.0f;
     } else if (a == "--relax-prose") {
       out.default_relax_r_prose = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax-prose"));
       explicit_relax_prose = true;
+      if (out.default_relax_r_prose > 0.0f && !out.explicit_no_relax.has_value()) {
+        out.explicit_no_relax = false;
+      }
     } else if (parse_dense_bool_arg(a, "--no-relax", bval)) {
+      out.explicit_no_relax = bval;
       if (bval) {
         out.default_relax_r = 0.0f;
         out.default_relax_r_prose = 0.0f;
       }
     }
-    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) out.exact_fp32 = bval;
+    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) {
+      out.exact_fp32 = bval;
+      out.explicit_exact_fp32 = bval;
+    }
     else if (a == "--mode") {
       requested_mode = std::string(next());
       mode_from_cli = true;
@@ -1386,12 +1399,23 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
                                    kv_from_cli, mode_exact_fp32, mode_no_relax, final_kv, mode_err)) {
       vx::fail("vx dense serve: {}", mode_err);
     }
-    if (mode_exact_fp32) out.exact_fp32 = true;
+    if (mode_exact_fp32) {
+      out.exact_fp32 = true;
+      out.explicit_exact_fp32 = true;
+    }
     if (mode_no_relax) {
       out.default_relax_r = 0.0f;
       out.default_relax_r_prose = 0.0f;
+      out.explicit_no_relax = true;
     }
+    if (kv_from_cli) out.explicit_kv_cli = true;
     if (!final_kv.empty()) apply_kv_mode_str(final_kv, out.kv_q8, out.kv_fp4, &out.kv_xq_bits);
+  }
+  if (read_env && !out.explicit_no_relax.has_value()) {
+    if (const char* nr = getenv_vx_axd_vxd(nullptr, "AXD_NO_RELAX", "VXD_NO_RELAX"); nr && std::atoi(nr) != 0) {
+      out.default_relax_r = 0.0f;
+      out.default_relax_r_prose = 0.0f;
+    }
   }
 
   if (out.port_int < 1 || out.port_int > 65535) vx::fail("vx dense serve: --port {} out of range [1, 65535]", out.port_int);
@@ -2853,15 +2877,18 @@ int cmd_run(int argc, char** argv) {
   float relax_r = 0.0f;        // Default 100% strict lossless
   float relax_r_prose = 0.0f;  // Default 100% strict lossless
   bool no_relax = false;
+  std::optional<bool> explicit_no_relax;
   bool explicit_relax_prose = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
   int kv_xq_bits = 0;
+  bool explicit_kv_cli = false;
   bool exact_fp32 = false;
+  std::optional<bool> explicit_exact_fp32;
   bool force_paged_kv = false;
   int paged_kv_tokens = 0;
   int dflash_slots_req = 0;
-  int prefill_chunk = axd::engine::kPrefillChunkSize;
+  int prefill_chunk = 0;  // 0 = auto; >0 = explicit --prefill-chunk N
   bool unlock_concurrency = false;
   bool cli_positional_model_seen = false;
   int chat_mode = -1;  // -1 = auto (ON for MuseGlimmer & Gemma4 instruct), 0 = raw prompt, 1 = wrap chat template
@@ -2999,26 +3026,44 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--cooldown-temp") cooldown_temp = std::max(0, axd::cli::parse_strict_int_flag(next(), "--cooldown-temp"));
     else if (a == "--cooldown-sec") cooldown_sec = std::max(0, axd::cli::parse_strict_int_flag(next(), "--cooldown-sec"));
     else if (a == "--temp" || a == "--temperature") temps.push_back(static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--temp")));
-    else if (a == "--relax") { relax_r = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax")); no_relax = (relax_r <= 0.0f); }
-    else if (a == "--relax-prose") { relax_r_prose = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax-prose")); explicit_relax_prose = true; }
-    else if (parse_dense_bool_arg(a, "--no-relax", bval)) { no_relax = bval; if (bval) { relax_r = 0.0f; relax_r_prose = 0.0f; } }
-    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) { exact_fp32 = bval; }
+    else if (a == "--relax") {
+      relax_r = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax"));
+      no_relax = (relax_r <= 0.0f);
+      explicit_no_relax = no_relax;
+    }
+    else if (a == "--relax-prose") {
+      relax_r_prose = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax-prose"));
+      explicit_relax_prose = true;
+      if (relax_r_prose > 0.0f && !explicit_no_relax.has_value()) {
+        no_relax = false;
+        explicit_no_relax = false;
+      }
+    }
+    else if (parse_dense_bool_arg(a, "--no-relax", bval)) {
+      no_relax = bval;
+      explicit_no_relax = bval;
+      if (bval) { relax_r = 0.0f; relax_r_prose = 0.0f; }
+    }
+    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) {
+      exact_fp32 = bval;
+      explicit_exact_fp32 = bval;
+    }
     else if (a == "--geglu-skip") geglu_skip = axd::cli::parse_strict_double_flag(next(), "--geglu-skip");
     else if (a == "--dma-ratio") dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
       vram_margin_explicit = true;
     }
-    else if (parse_dense_bool_arg(a, "--kv-q8", bval)) { if (bval) { kv_q8 = true; kv_fp4 = false; kv_xq_bits = 0; } }
-    else if (parse_dense_bool_arg(a, "--kv-f16", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 0; } }
+    else if (parse_dense_bool_arg(a, "--kv-q8", bval)) { if (bval) { kv_q8 = true; kv_fp4 = false; kv_xq_bits = 0; explicit_kv_cli = true; } }
+    else if (parse_dense_bool_arg(a, "--kv-f16", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 0; explicit_kv_cli = true; } }
     else if (parse_dense_bool_arg(a, "--kv-fp4", bval) || parse_dense_bool_arg(a, "--kv-q4", bval) ||
              parse_dense_bool_arg(a, "--kv-nvfp4", bval) || parse_dense_bool_arg(a, "--kv-nvfp4-raw", bval)) {
-      if (bval) { kv_q8 = true; kv_fp4 = true; kv_xq_bits = 0; }
+      if (bval) { kv_q8 = true; kv_fp4 = true; kv_xq_bits = 0; explicit_kv_cli = true; }
     }
-    else if (parse_dense_bool_arg(a, "--kv-xq2", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 2; } }
-    else if (parse_dense_bool_arg(a, "--kv-xq3", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 3; } }
-    else if (parse_dense_bool_arg(a, "--kv-xq4", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 4; } }
-    else if (a == "--kv-mode" || a == "--kv") apply_kv_mode_str(next(), kv_q8, kv_fp4, &kv_xq_bits);
+    else if (parse_dense_bool_arg(a, "--kv-xq2", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 2; explicit_kv_cli = true; } }
+    else if (parse_dense_bool_arg(a, "--kv-xq3", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 3; explicit_kv_cli = true; } }
+    else if (parse_dense_bool_arg(a, "--kv-xq4", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 4; explicit_kv_cli = true; } }
+    else if (a == "--kv-mode" || a == "--kv") { apply_kv_mode_str(next(), kv_q8, kv_fp4, &kv_xq_bits); explicit_kv_cli = true; }
     else if (parse_dense_bool_arg(a, "--chat", bval)) chat_mode = bval ? 1 : 0;
     else if (parse_dense_bool_arg(a, "--no-chat", bval)) chat_mode = bval ? 0 : 1;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
@@ -3038,17 +3083,18 @@ int cmd_run(int argc, char** argv) {
       fail_unknown_flag("vx dense run", a, kRunFlags);
     }
   }
-  (void)prefill_chunk;
   (void)unlock_concurrency;
   if (dflash_slots_req < 0) {
     no_drafter = true;
     drafter_arg = "none";
     explicit_drafter = true;
   }
-  if (const char* nr = getenv_axd_vxd("AXD_NO_RELAX", "VXD_NO_RELAX"); nr && std::atoi(nr) != 0) {
-    no_relax = true;
-    relax_r = 0.0f;
-    relax_r_prose = 0.0f;
+  if (!explicit_no_relax.has_value()) {
+    if (const char* nr = getenv_axd_vxd("AXD_NO_RELAX", "VXD_NO_RELAX"); nr && std::atoi(nr) != 0) {
+      no_relax = true;
+      relax_r = 0.0f;
+      relax_r_prose = 0.0f;
+    }
   }
   if (no_relax) {
     relax_r = 0.0f;
@@ -3166,10 +3212,12 @@ int cmd_run(int argc, char** argv) {
   populate_dense_device_hints(popts, pr, device);
   validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "RUN");
   bool eff_exact_fp32_run = exact_fp32;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    eff_exact_fp32_run = true;
+  if (!explicit_exact_fp32.has_value()) {
+    if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+      eff_exact_fp32_run = true;
+    }
   }
-  if (eff_exact_fp32_run && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+  if (eff_exact_fp32_run && !explicit_kv_cli && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
     popts.kv_fp8_or_q8 = false;
   }
   popts.drafter_loaded = draft.requested;
@@ -3231,15 +3279,13 @@ int cmd_run(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
+  if (prefill_chunk > 0) ecfg.prefill_superchunk_micro = prefill_chunk;
   ecfg.reserved_vram_after_engine = draft.vram_reserve + vision_vram_reserve;
   if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
     const uint64_t mm_sz = estimate_vision_mmproj_size_bytes(mmproj_path);
     if (mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
   }
-  if (exact_fp32) ecfg.exact_fp32_fitq = true;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    ecfg.exact_fp32_fitq = true;
-  }
+  ecfg.exact_fp32_fitq = eff_exact_fp32_run;
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
   if (is_fitq1_model) {
     target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -3271,12 +3317,23 @@ int cmd_run(int argc, char** argv) {
       if (pf_len <= 0) continue;
       std::vector<int32_t> pf_toks(static_cast<size_t>(pf_len));
       for (int i = 0; i < pf_len; ++i) pf_toks[static_cast<size_t>(i)] = 100 + (i % 2048);
+      const bool full_vram_chunked =
+          (prefill_chunk > 0 && static_cast<size_t>(prefill_chunk) < pf_toks.size() &&
+           (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) == 0);
       double best_ms = 1e30;
       for (int r = 0; r < reps; ++r) {
         cooldown_gpu(gpu_pci_id, device, cooldown_temp, cooldown_sec, "prefill");
         target_eng.reset_kv();
         const auto t0 = std::chrono::steady_clock::now();
-        (void)target_eng.prefill(pf_toks, nullptr);
+        if (full_vram_chunked) {
+          const size_t step = static_cast<size_t>(prefill_chunk);
+          for (size_t off = 0; off < pf_toks.size(); off += step) {
+            const size_t take = std::min(step, pf_toks.size() - off);
+            (void)target_eng.prefill(std::span<const int32_t>(pf_toks.data() + off, take), nullptr);
+          }
+        } else {
+          (void)target_eng.prefill(pf_toks, nullptr);
+        }
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         best_ms = std::min(best_ms, ms);
@@ -3682,6 +3739,8 @@ struct DenseServeLoadParams {
   bool auto_ctx = true;
   int max_slots = 1;
   bool exact_fp32 = false;
+  std::optional<bool> explicit_exact_fp32;
+  bool explicit_kv_cli = false;
   int paged_kv_tokens = 0;
   std::optional<bool> paged_kv_override;
   int dflash_slots = 0;
@@ -3885,8 +3944,10 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
                  ? axd::plan::compute_auto_paged_kv_pool_tokens(lp.max_slots, max_ctx, false, 0)
                  : (force_paged_kv ? std::max(1, max_ctx) : 0));
   bool eff_exact_fp32 = lp.exact_fp32;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    eff_exact_fp32 = true;
+  if (!lp.explicit_exact_fp32.has_value()) {
+    if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+      eff_exact_fp32 = true;
+    }
   }
   bool eff_kv_q8 = lp.kv_q8;
   bool eff_kv_fp4 = lp.kv_fp4;
@@ -3911,7 +3972,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr, lp.device);
   validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "SERVE");
-  if (eff_exact_fp32 && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+  if (eff_exact_fp32 && !lp.explicit_kv_cli && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
     eff_kv_q8 = false;
     popts.kv_fp8_or_q8 = false;
   }
@@ -3995,10 +4056,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   ecfg.lora_adapters = load_lora_specs(lp.lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = draft.vram_reserve + vision_vram_reserve;
-  if (lp.exact_fp32) ecfg.exact_fp32_fitq = true;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    ecfg.exact_fp32_fitq = true;
-  }
+  ecfg.exact_fp32_fitq = eff_exact_fp32;
   if (is_fitq1_model) {
     rt->target = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
     fitq1_weights.reset();
@@ -4158,6 +4216,8 @@ int cmd_serve(int argc, char** argv) {
   lp.auto_ctx = parsed.auto_ctx;
   lp.max_slots = parsed.max_slots;
   lp.exact_fp32 = parsed.exact_fp32;
+  lp.explicit_exact_fp32 = parsed.explicit_exact_fp32;
+  lp.explicit_kv_cli = parsed.explicit_kv_cli;
   lp.paged_kv_tokens = parsed.paged_kv_tokens;
   lp.paged_kv_override = parsed.paged_kv_override;
   lp.dflash_slots = parsed.dflash_slots;
@@ -4502,6 +4562,7 @@ int cmd_chat(int argc, char** argv) {
   bool kv_fp4 = false;
   int kv_xq_bits = 0;
   bool exact_fp32 = false;
+  std::optional<bool> explicit_exact_fp32;
   bool force_paged_kv = false;
   int paged_kv_tokens = 0;
   bool cli_positional_model_seen = false;
@@ -4652,7 +4713,7 @@ int cmd_chat(int argc, char** argv) {
     else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
     else if (a == "--spec-m") spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
-    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) exact_fp32 = bval;
+    else if (parse_dense_bool_arg(a, "--exact-fp32", bval)) { exact_fp32 = bval; explicit_exact_fp32 = bval; }
     else if (a == "--mode") { requested_mode = std::string(next()); mode_from_cli = true; }
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
@@ -4716,7 +4777,7 @@ int cmd_chat(int argc, char** argv) {
       vx::fail("vx dense chat: {}", mode_err);
     }
     (void)mode_no_relax;
-    if (mode_exact_fp32) exact_fp32 = true;
+    if (mode_exact_fp32) { exact_fp32 = true; explicit_exact_fp32 = true; }
     if (!final_kv.empty()) apply_kv_mode_str(final_kv, kv_q8, kv_fp4, &kv_xq_bits);
   }
   if (model_path.empty()) vx::fail("{} chat: specify a model path, directory, hf:org/repo, or --model <path>", CX_DENSE_CLI_NAME);
@@ -4788,10 +4849,12 @@ int cmd_chat(int argc, char** argv) {
   populate_dense_device_hints(popts, pr, device);
   validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "CHAT");
   bool eff_exact_fp32_chat = exact_fp32;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    eff_exact_fp32_chat = true;
+  if (!explicit_exact_fp32.has_value()) {
+    if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+      eff_exact_fp32_chat = true;
+    }
   }
-  if (eff_exact_fp32_chat && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+  if (eff_exact_fp32_chat && !kv_from_cli && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
     popts.kv_fp8_or_q8 = false;
   }
   popts.drafter_loaded = draft.is_dflash;
@@ -4846,10 +4909,7 @@ int cmd_chat(int argc, char** argv) {
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = draft.vram_reserve;
-  if (exact_fp32) ecfg.exact_fp32_fitq = true;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    ecfg.exact_fp32_fitq = true;
-  }
+  ecfg.exact_fp32_fitq = eff_exact_fp32_chat;
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -5171,7 +5231,9 @@ int cmd_bench_serve(int argc, char** argv) {
   bool kv_q8 = true;
   bool kv_fp4 = false;
   int kv_xq_bits = 0;
+  bool explicit_kv_cli = false;
   bool exact_fp32 = false;
+  std::optional<bool> explicit_exact_fp32;
   bool force_paged_kv = false;
   bool disable_paged_kv = false;
   int dflash_slots_req = 0;
@@ -5193,7 +5255,8 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--prompt-file") prompt_file = std::string(next());
     else if (a == "--concurrency") concurrencies = parse_int_csv(next());
     else if (a == "--max-slots" || a == "--slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
-    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
+    else if (bool uv = false; parse_dense_bool_arg(a, "--unlock-concurrency", uv) ||
+             parse_dense_bool_arg(a, "--max-slots-unlock", uv)) unlock_concurrency = uv;
     else if (bool pv = false; parse_dense_bool_arg(a, "--paged-kv", pv)) { force_paged_kv = pv; disable_paged_kv = !pv; }
     else if (a == "--no-paged-kv") { force_paged_kv = false; disable_paged_kv = true; }
     else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
@@ -5212,17 +5275,20 @@ int cmd_bench_serve(int argc, char** argv) {
       spec_m = (sv == "auto") ? 0 : std::clamp(std::stoi(std::string(sv)), 1, 32);
     }
     else if (a == "--temp" || a == "--temperature") temperature = std::stof(std::string(next()));
-    else if (a == "--no-relax") {}  // ContinuousBatchScheduler is always 100% strict lossless
-    else if (a == "--no-vision") {}  // Text-only serve bench never loads vision mmproj
-    else if (a == "--verify-parity") verify_parity = true;
-    else if (a == "--chat") use_chat = true;
-    else if (a == "--no-chat") use_chat = false;
+    else if (bool nrv = false; parse_dense_bool_arg(a, "--no-relax", nrv)) { (void)nrv; }  // ContinuousBatchScheduler is always 100% strict lossless
+    else if (bool nvv = false; parse_dense_bool_arg(a, "--no-vision", nvv)) { (void)nvv; }  // Text-only serve bench never loads vision mmproj
+    else if (bool vpv = false; parse_dense_bool_arg(a, "--verify-parity", vpv)) verify_parity = vpv;
+    else if (bool cv = false; parse_dense_bool_arg(a, "--chat", cv)) use_chat = cv;
+    else if (bool ncv = false; parse_dense_bool_arg(a, "--no-chat", ncv)) use_chat = !ncv;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
     else if (a == "--device") { device = std::stoi(std::string(next())); devices_list.clear(); }
     else if (a == "--devices" || a == "--stages") devices_list = parse_int_csv(next());
     else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
-    else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (bool ppv = false; parse_dense_bool_arg(a, "--pp", ppv)) {
+      if (ppv) parallel_pref = axd::plan::ParallelPref::Pipeline;
+      else if (parallel_pref == axd::plan::ParallelPref::Pipeline) parallel_pref = axd::plan::ParallelPref::Auto;
+    }
     else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
     else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
@@ -5232,16 +5298,17 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     }
-    else if (a == "--kv-q8") { kv_q8 = true; kv_fp4 = false; kv_xq_bits = 0; }
-    else if (a == "--kv-f16") { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 0; }
-    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
-      kv_q8 = true; kv_fp4 = true; kv_xq_bits = 0;
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-q8", kvb)) { if (kvb) { kv_q8 = true; kv_fp4 = false; kv_xq_bits = 0; explicit_kv_cli = true; } }
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-f16", kvb)) { if (kvb) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 0; explicit_kv_cli = true; } }
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-fp4", kvb) || parse_dense_bool_arg(a, "--kv-q4", kvb) ||
+             parse_dense_bool_arg(a, "--kv-nvfp4", kvb) || parse_dense_bool_arg(a, "--kv-nvfp4-raw", kvb)) {
+      if (kvb) { kv_q8 = true; kv_fp4 = true; kv_xq_bits = 0; explicit_kv_cli = true; }
     }
-    else if (a == "--kv-xq2") { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 2; }
-    else if (a == "--kv-xq3") { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 3; }
-    else if (a == "--kv-xq4") { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 4; }
-    else if (a == "--kv-mode" || a == "--kv") apply_kv_mode_str(next(), kv_q8, kv_fp4, &kv_xq_bits);
-    else if (a == "--exact-fp32") exact_fp32 = true;
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-xq2", kvb)) { if (kvb) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 2; explicit_kv_cli = true; } }
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-xq3", kvb)) { if (kvb) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 3; explicit_kv_cli = true; } }
+    else if (bool kvb = false; parse_dense_bool_arg(a, "--kv-xq4", kvb)) { if (kvb) { kv_q8 = false; kv_fp4 = false; kv_xq_bits = 4; explicit_kv_cli = true; } }
+    else if (a == "--kv-mode" || a == "--kv") { apply_kv_mode_str(next(), kv_q8, kv_fp4, &kv_xq_bits); explicit_kv_cli = true; }
+    else if (bool eb = false; parse_dense_bool_arg(a, "--exact-fp32", eb)) { exact_fp32 = eb; explicit_exact_fp32 = eb; }
     else vx::fail("axd bench-serve: unknown argument '{}'", a);
   }
   (void)unlock_concurrency;
@@ -5318,10 +5385,12 @@ int cmd_bench_serve(int argc, char** argv) {
   populate_dense_device_hints(popts, pr, device);
   validate_gguf_tp_kv_fp4_or_fail(model_spec, popts, "BENCH-SERVE");
   bool eff_exact_fp32_bs = exact_fp32;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    eff_exact_fp32_bs = true;
+  if (!explicit_exact_fp32.has_value()) {
+    if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+      eff_exact_fp32_bs = true;
+    }
   }
-  if (eff_exact_fp32_bs && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
+  if (eff_exact_fp32_bs && !explicit_kv_cli && !popts.kv_fp4 && popts.kv_xq_bits == 0) {
     popts.kv_fp8_or_q8 = false;
   }
   popts.drafter_loaded = use_dflash;
@@ -5367,10 +5436,7 @@ int cmd_bench_serve(int argc, char** argv) {
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = draft.vram_reserve;
-  if (exact_fp32) ecfg.exact_fp32_fitq = true;
-  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
-    ecfg.exact_fp32_fitq = true;
-  }
+  ecfg.exact_fp32_fitq = eff_exact_fp32_bs;
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
