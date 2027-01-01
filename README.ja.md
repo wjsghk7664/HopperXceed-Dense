@@ -1,21 +1,21 @@
 # HopperXceed-Dense
 
 <!-- XCEED-HUB-BANNER-V1 -->
-> 🚀 **統合ハブ `CUDAXceed v1.2.3` リリース：** 本アーキテクチャ特化フォークは 6 世代ネイティブ統合エンジン **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**（`sm_70..sm_121a` + `sm_61`）からビルドされています。**[統合ハブを Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · [インタラクティブセットアップハブ](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [スポンサー](https://github.com/sponsors/wjsghk7664)
+> 🚀 **統合ハブ `CUDAXceed v1.2.4` リリース：** 本アーキテクチャ特化フォークは 6 世代ネイティブ統合エンジン **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**（`sm_70..sm_121a` + `sm_61`）からビルドされています。**[統合ハブを Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · [インタラクティブセットアップハブ](https://wjsghk7664.github.io/CUDAXceed/) · [XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · [Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · [スポンサー](https://github.com/sponsors/wjsghk7664)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" />
+  <img src="https://img.shields.io/badge/Version-v1.2.4-10B981.svg" alt="Version: v1.2.4" />
   <img src="https://img.shields.io/badge/Arch-Hopper%20(sm__90a)-76B900.svg" alt="Hopper sm_90a" />
   <img src="https://img.shields.io/badge/Scope-Lean%20Dense%2FVLM-0D9488.svg" alt="Scope" />
-  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.1.0-2563EB.svg" alt="Upstream CUDAXceed v1.1.0" />
+  <img src="https://img.shields.io/badge/Upstream-CUDAXceed%20v1.2.4-2563EB.svg" alt="Upstream CUDAXceed v1.2.4" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
-アップストリーム **[CUDAXceed v1.1.0](https://github.com/wjsghk7664/CUDAXceed)** から決定論的にエクスポートされた軽量スタンドアロン Hopper Dense/VLM 専用派生リポジトリです（`CX_ARCH_PACKS=hopper;ampere;portable`、`CX_MODEL_SCOPE=dense`）。
+アップストリーム **[CUDAXceed v1.2.4](https://github.com/wjsghk7664/CUDAXceed)** から決定論的にエクスポートされた軽量スタンドアロン Hopper Dense/VLM 専用派生リポジトリです（`CX_ARCH_PACKS=hopper;ampere;portable`、`CX_MODEL_SCOPE=dense`）。
 
 ---
 
@@ -31,7 +31,7 @@
 
 | 項目 | 値 |
 | :--- | :--- |
-| **リリースバージョン** | **`v1.1.0`**（`CUDAXceed` main の `XQ v2.2` + PR #18/#19 含む同期） |
+| **リリースバージョン** | **`v1.2.4`**（`CUDAXceed` main の `XQ v2.2` + PR #18/#19 含む同期） |
 | **対象アーキテクチャ** | **Hopper (`sm_90a`)** — H100 SXM5 80GB、H100 PCIe 80GB、H100 NVL 94GB、H200 SXM 141GB、GH200 Grace Hopper |
 | **モデル範囲** | **軽量スタンドアロン汎用 Dense/VLM 専用**（MoE コンパイル単位ゼロ；`Muse-Glimmer`、`Gemma 2/3/4`、`Llama 3/3.3`、`Qwen 2.5/3`、`Phi-3/4`、`EXAONE`、Vision VLM） |
 | **CMake 軸** | `CX_ARCH_PACKS=hopper;ampere;portable` · `CX_MODEL_SCOPE=dense` · `HXD_CUDA_ARCH=90a-real` |
